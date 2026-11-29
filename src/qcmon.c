@@ -58,6 +58,11 @@ static int g_zn = 0;
 static int g_scanned = 0;
 static int g_temp_fail = 0;
 
+#define MAXSH 32
+static int g_sh_idx[MAXSH];
+static int g_sh_n = 0;
+static int g_sh_scanned = 0;
+
 /* 配置，键名与 state.conf 相同 */
 typedef struct {
     char temp_mode[16];
@@ -102,6 +107,8 @@ static char g_unlock_orig[320];
 static char g_spoof_flag[320];
 static char g_sensor[320];
 static char g_hb[320];
+static char g_shell_fmt_path[320];
+static char g_shell_state_path[320];
 
 static volatile sig_atomic_t g_stop = 0;
 static volatile sig_atomic_t g_reload = 0;
@@ -574,6 +581,7 @@ static void zones_scan(void)
 {
     g_zn = 0;
     g_temp_fail = 0;
+    g_sh_scanned = 0;
     DIR *d = opendir(g_therm);
     if (!d) { g_scanned = 1; return; }
     struct dirent *de;
@@ -893,43 +901,366 @@ static void spoof_clear_scope(int scope)
 
 /* ------------------------------------------------------------------ 壳温模拟 */
 
-/* 与 sd_shell_emul 一致：写 shell 类节点的 emul_temp，再补 /proc/shell-temp */
 static int g_emul_last = -1;
+static int g_sh_last_ok = -1;
+static int g_sh_ok = 0;
+static int g_sh_miss = 0;
+static int g_sh_max = -1000;
+static int g_sh_bound = 0;
+static char g_sh_why[24] = "off";
+static char g_shell_fmt[16] = "none";
 
-static void shell_emul_reset(void) { g_emul_last = -1; }
-
-static void shell_emul(int celsius)
+static int is_shell_type(const char *t)
 {
-    if (celsius == g_emul_last) return;
-    g_emul_last = celsius;
+    if (!t || !*t) return 0;
+    if (is_not_temp(t)) return 0;
+    return strcasestr(t, "shell") != NULL;
+}
 
-    int ms = celsius * 1000, n = 0, ps = 0;
-    for (int i = 0; i < g_zn; i++) {
-        if (g_z[i].cls != C_SHELL) continue;
-        char p[MAXPATH + 16];
-        snprintf(p, sizeof p, "%s/emul_temp", g_z[i].path);
-        if (access(p, W_OK) != 0) continue;
-        char b[24];
-        snprintf(b, sizeof b, "%d\n", ms);
-        if (write_str(p, b) == 0) n++;
+static void shell_scan(void)
+{
+    if (g_sh_scanned) return;
+    if (!g_scanned) zones_scan();
+    g_sh_n = 0;
+    for (int i = 0; i < g_zn && g_sh_n < MAXSH; i++) {
+        if (is_shell_type(g_z[i].type))
+            g_sh_idx[g_sh_n++] = i;
     }
-    /* 与 sd_shell_emul 一致：/proc/shell-temp 没有「写 0 = 关闭模拟」的语义，
-     * 写 0 会被读成 0℃，插电头几秒进低温保护（锁 5V/500mA）。关闭时干脆不写，
-     * 交还驱动自己更新；写死 30℃ 又会让节点永久停在假值。 */
-    if (celsius != 0 && access(g_shellproc, W_OK) == 0) {
+    g_sh_scanned = 1;
+}
+
+typedef struct {
+    int n;
+    int max;
+    int avg;
+    int front;
+    int back;
+    int frame;
+} shell_reads_t;
+
+static int shell_reads(shell_reads_t *r)
+{
+    memset(r, 0, sizeof *r);
+    r->max = -1000;
+    r->front = -1000;
+    r->back = -1000;
+    r->frame = -1000;
+    shell_scan();
+    long sum = 0;
+    for (int i = 0; i < g_sh_n; i++) {
+        zone_t *z = &g_z[g_sh_idx[i]];
+        int v = zone_temp(z);
+        if (v < -100) continue;
+        r->n++;
+        sum += v;
+        if (v > r->max) r->max = v;
+        if (strcasestr(z->type, "front")) r->front = v;
+        if (strcasestr(z->type, "back"))  r->back = v;
+        if (strcasestr(z->type, "frame")) r->frame = v;
+    }
+    if (r->n == 0) return -1;
+    r->avg = (int)(sum / r->n);
+    return 0;
+}
+
+static int shell_verify(int want, int *max_out)
+{
+    shell_reads_t r;
+    if (shell_reads(&r) < 0) {
+        if (max_out) *max_out = -1000;
+        return -1;
+    }
+    if (max_out) *max_out = r.max;
+    int diff = r.max - want;
+    if (diff < 0) diff = -diff;
+    return diff <= 2 ? 0 : -1;
+}
+
+static const char *shell_fmt_canon(const char *s)
+{
+    if (!strcmp(s, "idx")) return "idx";
+    if (!strcmp(s, "name")) return "name";
+    if (!strcmp(s, "plain")) return "plain";
+    if (!strcmp(s, "none")) return "none";
+    return NULL;
+}
+
+static int shell_fmt_detect(char *out, size_t n)
+{
+    char b[128];
+    if (read_line(g_shell_fmt_path, b, sizeof b) == 0) {
+        char *sp = b;
+        while (*sp && !isspace((unsigned char)*sp)) sp++;
+        *sp = 0;
+        const char *cf = shell_fmt_canon(b);
+        if (cf) {
+            snprintf(g_shell_fmt, sizeof g_shell_fmt, "%s", cf);
+            if (out && n) snprintf(out, n, "%s", g_shell_fmt);
+            return 0;
+        }
+    }
+
+    if (access(g_shellproc, F_OK) != 0) {
+        snprintf(g_shell_fmt, sizeof g_shell_fmt, "none");
+        if (out && n) snprintf(out, n, "%s", g_shell_fmt);
+        return -1;
+    }
+
+    const char *fmt = "none";
+    FILE *f = fopen(g_shellproc, "r");
+    if (f) {
+        char line[256] = "";
+        if (fgets(line, sizeof line, f)) {
+            char *e = line + strlen(line);
+            while (e > line && (e[-1] == '\n' || e[-1] == '\r')) *--e = 0;
+            if (line[0]) {
+                if (strchr(line, ':')) {
+                    fmt = "name";
+                } else {
+                    int has_d1 = 0, has_sp = 0, has_d2 = 0;
+                    for (const char *p = line; *p; p++) {
+                        unsigned char c = (unsigned char)*p;
+                        if (isdigit(c)) {
+                            if (!has_d1) has_d1 = 1;
+                            else if (has_sp) { has_d2 = 1; break; }
+                        } else if (has_d1 && isspace(c)) {
+                            has_sp = 1;
+                        }
+                    }
+                    if (has_d2) fmt = "idx";
+                    else if (has_d1) fmt = "plain";
+                    else fmt = "none";
+                }
+            }
+        }
+        fclose(f);
+    }
+
+    snprintf(g_shell_fmt, sizeof g_shell_fmt, "%s", fmt);
+    {
+        char fb[24];
+        snprintf(fb, sizeof fb, "%s\n", g_shell_fmt);
+        write_str(g_shell_fmt_path, fb);
+    }
+    if (out && n) snprintf(out, n, "%s", g_shell_fmt);
+    return 0;
+}
+
+static int shell_proc_write(int ms)
+{
+    if (ms <= 0) return 0;
+    if (access(g_shellproc, F_OK) != 0) return 0;
+    char fmt[16];
+    shell_fmt_detect(fmt, sizeof fmt);
+    if (access(g_shellproc, W_OK) != 0) return 0;
+
+    int ps = 0;
+    if (!strcmp(fmt, "name")) {
+        static const char *names[] = { "shell_front", "shell_frame", "shell_back", NULL };
+        for (int i = 0; names[i]; i++) {
+            char b[48];
+            snprintf(b, sizeof b, "%s:%d\n", names[i], ms);
+            if (write_str(g_shellproc, b) == 0) ps = 1;
+        }
+    } else if (!strcmp(fmt, "plain")) {
+        char b[32];
+        snprintf(b, sizeof b, "%d\n", ms);
+        if (write_str(g_shellproc, b) == 0) ps = 1;
+    } else {
         for (int t = 0; t <= 9; t++) {
             char b[32];
             snprintf(b, sizeof b, "%d %d\n", t, ms);
             if (write_str(g_shellproc, b) == 0) ps = 1;
         }
     }
+    return ps;
+}
 
-    if (celsius == 0) g_emul_ok = 1;
-    else if (n > 0 || ps > 0) g_emul_ok = 1;
-    else {
-        g_emul_ok = 0;
-        log_msg("W", "thermal", "壳温节点不可写（无 emul_temp 或权限被拒），目标 %d℃", celsius);
+static void shell_state_write(int ok, const char *why, int max_t)
+{
+    char line[160], max_s[16];
+    if (max_t > -100) snprintf(max_s, sizeof max_s, "%d", max_t);
+    else snprintf(max_s, sizeof max_s, "-");
+    snprintf(line, sizeof line, "ok=%d why=%s fmt=%s up=%d max=%s\n",
+             ok ? 1 : 0, why && *why ? why : "-",
+             g_shell_fmt[0] ? g_shell_fmt : "none",
+             up_ticks(), max_s);
+    write_str(g_shell_state_path, line);
+}
+
+static int shell_state_read(int *ok_out, char *why_out, size_t wn, int *max_out)
+{
+    if (ok_out) *ok_out = 0;
+    if (why_out && wn) snprintf(why_out, wn, "-");
+    if (max_out) *max_out = -1000;
+
+    char line[256];
+    if (read_line(g_shell_state_path, line, sizeof line) < 0) return -1;
+
+    int ok = 0, st_up = -1, max_t = -1000;
+    char why[32] = "-";
+    char *save = NULL;
+    for (char *tok = strtok_r(line, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save)) {
+        if (!strncmp(tok, "ok=", 3)) ok = atoi(tok + 3);
+        else if (!strncmp(tok, "why=", 4)) snprintf(why, sizeof why, "%.31s", tok + 4);
+        else if (!strncmp(tok, "up=", 3)) st_up = atoi(tok + 3);
+        else if (!strncmp(tok, "max=", 4)) {
+            if (strcmp(tok + 4, "-") != 0) max_t = atoi(tok + 4);
+        }
     }
+    int now_up = up_ticks();
+    if (now_up > 0 && st_up >= 0 && st_up > now_up)
+        return -1;
+    if (ok_out) *ok_out = ok;
+    if (why_out && wn) snprintf(why_out, wn, "%s", why);
+    if (max_out) *max_out = max_t;
+    return 0;
+}
+
+static void shell_unbind(void)
+{
+    if (!g_sh_bound) return;
+    shell_scan();
+    for (int i = 0; i < g_sh_n; i++) {
+        char target[MAXPATH + 32];
+        snprintf(target, sizeof target, "%s/temp", g_z[g_sh_idx[i]].path);
+        umount2(target, MNT_DETACH);
+    }
+    g_sh_bound = 0;
+}
+
+static int shell_bind(int celsius)
+{
+    const char *sb = getenv("SD_SHELL_BIND");
+    if (!sb || strcmp(sb, "1") != 0) return 0;
+    shell_scan();
+    int ok = 0;
+    for (int i = 0; i < g_sh_n; i++) {
+        if (spoof_one(&g_z[g_sh_idx[i]], celsius) == 0) ok++;
+    }
+    if (ok > 0) g_sh_bound = 1;
+    return ok;
+}
+
+static void shell_emul_reset(void)
+{
+    g_emul_last = -1;
+    g_sh_last_ok = -1;
+}
+
+static int shell_apply(int celsius)
+{
+    if (celsius != 0 && (celsius < 20 || celsius > 100)) {
+        log_msg("E", "thermal", "壳温超出合理范围(20-100℃): %d，忽略", celsius);
+        return -1;
+    }
+
+    if (celsius == 0 && g_emul_last == 0 && g_sh_last_ok == 1) return 0;
+    if (celsius != 0 && celsius == g_emul_last && g_sh_last_ok == 1) {
+        int max_t = -1000;
+        if (shell_verify(celsius, &max_t) == 0) {
+            g_sh_ok = 1;
+            g_sh_max = max_t;
+            snprintf(g_sh_why, sizeof g_sh_why, "ok");
+            shell_state_write(1, "ok", max_t);
+            return 0;
+        }
+    }
+
+    g_emul_last = celsius;
+    shell_scan();
+    shell_fmt_detect(NULL, 0);
+
+    if (celsius == 0) {
+        int n = 0;
+        for (int i = 0; i < g_sh_n; i++) {
+            char p[MAXPATH + 32];
+            snprintf(p, sizeof p, "%s/emul_temp", g_z[g_sh_idx[i]].path);
+            if (access(p, W_OK) != 0) continue;
+            if (write_str(p, "0\n") == 0) n++;
+        }
+        shell_unbind();
+        g_sh_ok = 1;
+        g_sh_last_ok = 1;
+        g_sh_miss = 0;
+        snprintf(g_sh_why, sizeof g_sh_why, "off");
+        {
+            shell_reads_t sr;
+            g_sh_max = (shell_reads(&sr) == 0) ? sr.max : -1000;
+        }
+        shell_state_write(1, "off", g_sh_max);
+        log_msg("D", "thermal", "关闭壳温模拟：emul_temp 归零(%d)，shell-temp 交还驱动", n);
+        return 0;
+    }
+
+    int ms = celsius * 1000, n = 0, ps = 0;
+    for (int i = 0; i < g_sh_n; i++) {
+        char p[MAXPATH + 32];
+        snprintf(p, sizeof p, "%s/emul_temp", g_z[g_sh_idx[i]].path);
+        if (access(p, W_OK) != 0) continue;
+        char b[24];
+        snprintf(b, sizeof b, "%d\n", ms);
+        if (write_str(p, b) == 0) n++;
+    }
+    /* /proc/shell-temp 没有「写 0 = 关闭模拟」的语义：写 0 会被读成 0℃，
+     * 插电头几秒进低温保护（锁 5V/500mA）。仅 celsius != 0 时按探测格式写入。 */
+    if (access(g_shellproc, F_OK) == 0) {
+        ps = shell_proc_write(ms);
+    }
+
+    if (n == 0 && ps == 0) {
+        int has_proc = (access(g_shellproc, F_OK) == 0);
+        int wz = shell_bind(celsius);
+        int max_t = -1000;
+        int vok = (wz > 0 && shell_verify(celsius, &max_t) == 0);
+        if (g_sh_n == 0 && !has_proc) snprintf(g_sh_why, sizeof g_sh_why, "no_node");
+        else if (wz > 0) snprintf(g_sh_why, sizeof g_sh_why, "bind_only");
+        else snprintf(g_sh_why, sizeof g_sh_why, "write_fail");
+        if (max_t <= -100) {
+            shell_reads_t sr;
+            if (shell_reads(&sr) == 0) max_t = sr.max;
+        }
+        g_sh_max = max_t;
+        g_sh_ok = vok ? 1 : 0;
+        g_sh_last_ok = g_sh_ok;
+        shell_state_write(g_sh_ok, g_sh_why, g_sh_max);
+        log_msg("W", "thermal", "壳温主路径写不进（zone=%d shell-temp=%s）：%s",
+                g_sh_n, has_proc ? "yes" : "no", g_sh_why);
+        return -1;
+    }
+
+    int max_t = -1000;
+    if (shell_verify(celsius, &max_t) == 0) {
+        g_sh_ok = 1;
+        g_sh_miss = 0;
+        g_sh_max = max_t;
+        snprintf(g_sh_why, sizeof g_sh_why, "ok");
+        g_sh_last_ok = 1;
+        shell_state_write(1, "ok", max_t);
+        log_msg("D", "thermal", "壳温 %d℃ 生效（emul=%d proc=%d 回读=%d）",
+                celsius, n, ps, max_t);
+    } else {
+        g_sh_miss++;
+        g_sh_ok = 0;
+        g_sh_max = max_t;
+        snprintf(g_sh_why, sizeof g_sh_why, "no_effect");
+        g_sh_last_ok = 0;
+        shell_state_write(0, "no_effect", max_t);
+        if (g_sh_miss <= 1 || g_sh_miss % 20 == 0) {
+            if (max_t > -100)
+                log_msg("W", "thermal", "壳温写了但没压住：目标 %d℃，回读 %d℃（emul=%d proc=%d，第 %d 次）",
+                        celsius, max_t, n, ps, g_sh_miss);
+            else
+                log_msg("W", "thermal", "壳温写了但没压住：目标 %d℃，回读 -（emul=%d proc=%d，第 %d 次）",
+                        celsius, n, ps, g_sh_miss);
+        }
+    }
+    return 0;
+}
+
+static void shell_emul(int celsius)
+{
+    g_emul_ok = (shell_apply(celsius) == 0) ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------ 电流墙 */
@@ -1380,6 +1711,18 @@ static void scr_tick(void)
 static char g_cool_path[MAXPATH];
 static int g_cool_none = 0;
 static int g_cool_logged = -99;      /* 上一次记下的档位，-99 = 还没记过 */
+static char g_cool_cause_logged[24] = "";
+
+static const char *pwr_cause(int cool)
+{
+    if (!g_c.temp_mode[0] || !strcmp(g_c.temp_mode, "off")) return "spoof_off";
+    if (cool < 0) return "unknown";
+    if (cool == 0) return "ok";
+    if (cool == 1) return "low_power";
+    int sh_ok = 0;
+    if (shell_state_read(&sh_ok, NULL, 0, NULL) == 0 && sh_ok == 1) return "thermal";
+    return "spoof_failed";
+}
 
 static int cool_node(char *out, size_t n)
 {
@@ -1415,6 +1758,7 @@ static void cool_tick(void)
         if (g_cool_logged != -1) {
             log_msg("W", "charge", "cool_down：本机没有这个节点，跳过");
             g_cool_logged = -1;
+            g_cool_cause_logged[0] = 0;
         }
         return;
     }
@@ -1429,16 +1773,48 @@ static void cool_tick(void)
         if (g_cool_logged != -2) {
             log_msg("W", "charge", "cool_down 节点存在但读不到（%s），降流状态未知", node);
             g_cool_logged = -2;
+            g_cool_cause_logged[0] = 0;
         }
         return;
     }
-    if (cur == g_cool_logged) return;
 
-    if (cur > 0)
-        log_msg("I", "charge", "cool_down=%d（亮屏降流标记，只记录不写入）", cur);
+    const char *cause = pwr_cause(cur);
+    if (cur == g_cool_logged && !strcmp(cause, g_cool_cause_logged)) return;
+
+    char why[32] = "-";
+    int sh_ok = 0, max_t = -1000;
+    if (shell_state_read(&sh_ok, why, sizeof why, &max_t) < 0)
+        snprintf(why, sizeof why, "-");
+    if (max_t <= -100) {
+        shell_reads_t sr;
+        if (shell_reads(&sr) == 0) max_t = sr.max;
+    }
+
+    char tgt_s[16], max_s[16];
+    if (!g_c.temp_mode[0] || !strcmp(g_c.temp_mode, "off"))
+        snprintf(tgt_s, sizeof tgt_s, "off");
     else
-        log_msg("I", "charge", "cool_down=0（当前没被降流）");
+        snprintf(tgt_s, sizeof tgt_s, "%d", g_c.shell_temp);
+    if (max_t > -100) snprintf(max_s, sizeof max_s, "%d", max_t);
+    else snprintf(max_s, sizeof max_s, "?");
+
+    if (cur == 0)
+        log_msg("I", "charge", "cool=0 cause=%s shell=%s/%s（当前没被降流）", cause, tgt_s, max_s);
+    else
+        log_msg("I", "charge", "cool=%d cause=%s shell=%s/%s（亮屏降流档位，只记录不写入）",
+                cur, cause, tgt_s, max_s);
+
+    if (strcmp(cause, g_cool_cause_logged) != 0) {
+        if (!strcmp(cause, "spoof_failed")) {
+            log_msg("W", "charge", "壳温没压住，降流是它触发的：target=%s℃ 实测=%s℃ reason=%s",
+                    tgt_s, max_s, why[0] ? why : "-");
+        } else if (!strcmp(cause, "low_power")) {
+            log_msg("W", "charge", "cool_down=1 = ColorOS 的「仅 10W 充电」开关被打开，与温度无关；关掉它才会恢复");
+        }
+    }
+
     g_cool_logged = cur;
+    snprintf(g_cool_cause_logged, sizeof g_cool_cause_logged, "%s", cause);
 }
 
 /* ---------------------------------------------------------------- 阶梯解锁 */
@@ -2576,6 +2952,8 @@ static void paths_init(void)
     snprintf(g_spoof_flag, sizeof g_spoof_flag, "%s/spoof.pending", g_run);
     snprintf(g_sensor, sizeof g_sensor, "%s/sensor", g_run);
     snprintf(g_hb, sizeof g_hb, "%s/hb", g_run);
+    snprintf(g_shell_fmt_path, sizeof g_shell_fmt_path, "%s/shell.fmt", g_run);
+    snprintf(g_shell_state_path, sizeof g_shell_state_path, "%s/shell.state", g_run);
 }
 
 /* core / noncore 伪装：shell 版也只在启动与配置变化时应用，不做每轮重贴。
@@ -2714,7 +3092,6 @@ static int loop_once(int *mode_changed)
     int charging = !strcmp(st, "Charging") || !strcmp(st, "Full");
 
     int hot_cut = hot_cutoff_check();
-    cool_tick();
     chg_snapshot(charging);
 
     if (!hot_cut) {
@@ -2777,6 +3154,7 @@ static int loop_once(int *mode_changed)
         }
     }
 
+    cool_tick();
     hb_write();
     telemetry();
 
@@ -2879,6 +3257,20 @@ static void log_env(void)
             model[0] ? model : "?", rom[0] ? rom : "?", kver[0] ? kver : "?",
             soc[0] ? soc : "?", g_plat, g_c.tick, g_c.temp_mode);
 
+    shell_scan();
+    shell_fmt_detect(NULL, 0);
+    {
+        int emul_n = 0;
+        for (int i = 0; i < g_zn; i++) {
+            char ep[MAXPATH + 32];
+            snprintf(ep, sizeof ep, "%s/emul_temp", g_z[i].path);
+            if (access(ep, F_OK) == 0) emul_n++;
+        }
+        int has_proc = (access(g_shellproc, F_OK) == 0);
+        log_msg("I", "env", "emul=%d shell-temp=%s(%s) shell-zone=%d",
+                emul_n, has_proc ? "yes" : "no", g_shell_fmt, g_sh_n);
+    }
+
     snprintf(p, sizeof p, "%s/usb/type", g_ps);
     if (read_line(p, type, sizeof type) < 0) type[0] = 0;
     type[strcspn(type, "\r\n")] = 0;
@@ -2935,8 +3327,28 @@ static void log_env(void)
         char cn[MAXPATH];
         if (cool_node(cn, sizeof cn) == 0) {
             int v = 0;
-            if (read_int(cn, &v) == 0) log_msg("I", "env", "cool_down=%d（%s）", v, cn);
-            else log_msg("W", "env", "cool_down 节点存在但读不到（%s）", cn);
+            if (read_int(cn, &v) == 0) {
+                const char *cause = pwr_cause(v);
+                char why[32] = "-";
+                int sh_ok = 0, max_t = -1000;
+                if (shell_state_read(&sh_ok, why, sizeof why, &max_t) < 0)
+                    snprintf(why, sizeof why, "-");
+                if (max_t <= -100) {
+                    shell_reads_t sr;
+                    if (shell_reads(&sr) == 0) max_t = sr.max;
+                }
+                char tgt_s[16], max_s[16];
+                if (!g_c.temp_mode[0] || !strcmp(g_c.temp_mode, "off"))
+                    snprintf(tgt_s, sizeof tgt_s, "off");
+                else
+                    snprintf(tgt_s, sizeof tgt_s, "%d", g_c.shell_temp);
+                if (max_t > -100) snprintf(max_s, sizeof max_s, "%d", max_t);
+                else snprintf(max_s, sizeof max_s, "-");
+                log_msg("I", "env", "cool_down=%d（%s） cause=%s shell=%s/%s why=%s",
+                        v, cn, cause, tgt_s, max_s, why[0] ? why : "-");
+            } else {
+                log_msg("W", "env", "cool_down 节点存在但读不到（%s）", cn);
+            }
         } else {
             log_msg("I", "env", "cool_down=none（本机没有这个节点，不算失败）");
         }
@@ -3045,11 +3457,12 @@ int main(int argc, char **argv)
             char st[32];
             batt_status(st, sizeof st);
             int charging = !strcmp(st, "Charging") || !strcmp(st, "Full");
-                    scr_tick();
-            cool_tick();
+            scr_tick();
             batt_sp_guard();
             if (!strcmp(g_c.temp_mode, "static")) shell_emul(shell_target());
             else if (!strcmp(g_c.temp_mode, "charge")) charge_tick();
+            else shell_emul(0);
+            cool_tick();
             hb_write();
             telemetry();
             sync_desc();

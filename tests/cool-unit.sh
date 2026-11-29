@@ -1,5 +1,5 @@
 #!/bin/sh
-# sd_cool_tick 单元测试：假 sysroot + 直接调用函数，不依赖真机
+# sd_cool_tick & shell_apply 单元测试：假 sysroot + 直接调用函数，不依赖真机
 # 用法：sh tests/cool-unit.sh
 set -u
 BASE=/tmp/qcu
@@ -9,11 +9,11 @@ ok()  { PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; }
 bad() { FAIL=$((FAIL+1)); printf '  FAIL %s\n' "$1"; }
 chk() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1（期望 $3，实际 $2）"; fi; }
 
-MOD=$(cd "$(dirname "$0")/.." && pwd)
+MOD=${MODDIR:-$(cd "$(dirname "$0")/.." && pwd)}
 
 setup() {
     rm -rf "$BASE"
-    mkdir -p "$ROOT/ps/battery" "$ROOT/oplus/battery" "$ROOT/bl/panel0-backlight" "$BASE/data"
+    mkdir -p "$ROOT/ps/battery" "$ROOT/oplus/battery" "$ROOT/bl/panel0-backlight" "$ROOT/proc" "$ROOT/zones" "$BASE/data"
     printf 'Charging\n' >"$ROOT/ps/battery/status"
     printf '34000\n'    >"$ROOT/ps/battery/temp"
     printf '40\n'       >"$ROOT/ps/battery/capacity"
@@ -32,18 +32,25 @@ EOF
 # 每次新起子 shell，避免函数间状态残留
 run_cool() {
     SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
-    SD_BL=$ROOT/bl SD_FB=$ROOT/none MODDIR=$MOD \
+    SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_SHELL_TEMP=$ROOT/proc/shell-temp \
+    SD_ZONE_GLOB="$ROOT/zones/thermal_zone*" MODDIR=$MOD \
     sh -c '. "$MODDIR/lib/qc.sh"; sd_state_load; _sd_st_loaded=1; _sd_screen_on=$1; sd_cool_tick' _ "$1" 2>/dev/null
+}
+
+run_qc() {
+    ROOT=$ROOT SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
+    SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_SHELL_TEMP=$ROOT/proc/shell-temp \
+    SD_ZONE_GLOB="$ROOT/zones/thermal_zone*" MODDIR=$MOD \
+    sh -c '. "$MODDIR/lib/qc.sh"; sd_state_load; _sd_st_loaded=1; '"$1" 2>/dev/null
 }
 
 cool() { cat "$ROOT/oplus/battery/cool_down" | tr -d ' \r\n'; }
 setb() { printf '%s\n' "$2" >"$ROOT/ps/battery/$1"; }
 setcool() { printf '%s\n' "$1" >"$ROOT/oplus/battery/cool_down"; }
+mkz() { mkdir -p "$ROOT/zones/$1"; printf '%s\n' "$2" >"$ROOT/zones/$1/type"; printf '%s\n' "$3" >"$ROOT/zones/$1/temp"; [ $# -ge 4 ] && printf '%s\n' "$4" >"$ROOT/zones/$1/emul_temp"; }
 
 echo "[1] 只读：任何电流/温度/电量/屏幕都不改 cool_down"
-# 3.0~3.1.12 这里会写 0（"降流解除"）。三次实测全是净损失，最惨的 PJD110
-# 写 3→0 之后 33.6W 掉到 2.2W、45 分钟没回来（vusb 8V→5.15V、vooc 1→0）。
-# 3.1.13 起只读，下面每个场景都必须原样不动。
+# 3.0~3.1.12 这里会写 0。三次实测全是净损失，3.1.13 起只读，下面每个场景都必须原样不动。
 setup; run_cool 1
 chk "34℃/40% → 不动" "$(cool)" "7"
 
@@ -86,17 +93,16 @@ setup; setcool 0; run_cool 1
 chk "已经是 0 → 保持 0" "$(cool)" "0"
 
 echo "[1d] 只读也要留痕：档位变了记一条，不变不重复"
-# 只有同一个进程里连跑两轮才看得出「不重复」；单次命令每次都是新进程，
-# 上一档位自然丢，计数没有意义。
 run_seq() {   # $1 = 两轮之间要不要改档位
     SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
-    SD_BL=$ROOT/bl SD_FB=$ROOT/none MODDIR=$MOD \
+    SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_SHELL_TEMP=$ROOT/proc/shell-temp \
+    SD_ZONE_GLOB="$ROOT/zones/thermal_zone*" MODDIR=$MOD \
     sh -c '. "$MODDIR/lib/qc.sh"; sd_state_load; _sd_st_loaded=1
            sd_cool_tick
            [ -n "$1" ] && printf "%s\n" "$1" >"$SD_OPLUS_CHG/cool_down"
            sd_cool_tick' _ "$1" 2>/dev/null
 }
-logc() { grep -ac 'cool_down=' "$BASE/data/log.txt" 2>/dev/null || echo 0; }
+logc() { grep -ac '\[charge\] cool=' "$BASE/data/log.txt" 2>/dev/null || echo 0; }
 
 setup; setcool 7; run_seq ""
 chk "两轮同档位只记 1 条" "$(logc)" "1"
@@ -107,8 +113,8 @@ chk "档位 7→3 记 2 条" "$(logc)" "2"
 setup; setcool 3; run_seq 0
 chk "档位 3→0 也记" "$(logc)" "2"
 
-chk "日志里有档位原文" \
-    "$(grep -a 'cool_down=3（亮屏降流标记，只记录不写入）' "$BASE/data/log.txt" | wc -l | tr -d ' ')" "1"
+chk "日志里有档位与归因" \
+    "$(grep -acE 'cool=3 cause=.*' "$BASE/data/log.txt" 2>/dev/null || echo 0)" "1"
 
 echo "[2] 不该动的场景"
 setup; run_cool 0
@@ -149,8 +155,6 @@ setup; setcool 0; run_cool 1
 chk "已是 0 时保持" "$(cool)" "0"
 
 echo "[5] 亮屏快充 FCC 死区"
-# 驱动自己也在动态算 FCC；贴目标值反复覆盖会让电流在两档间跳成锯齿。
-# 目标是 2000mA 时：1400 才写，1500（差 25% 以内）不动。
 FCC=$ROOT/oplus_chg/battery/chg_current_max
 run_scr() {
     SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
@@ -173,10 +177,139 @@ printf '2000\n' >"$BASE/data/run/fcc.norm"
 printf '2300\n' >"$FCC"
 chk "2300 已超目标 → 不动" "$(run_scr | tr -d ' \r\n')" "2300"
 
+echo "[6] /proc/shell-temp 格式自动探测与写入"
+setup
+printf 'shell_back:38000\n' >"$ROOT/proc/shell-temp"
+run_qc 'sd_shell_apply 30'
+chk "name 格式探测并缓存" "$(tr -d ' \r\n' <"$BASE/data/run/shell.fmt")" "name"
+chk "name 格式写入 shell_back:30000" "$(tr -d ' \r\n' <"$ROOT/proc/shell-temp")" "shell_back:30000"
+
+setup
+printf '0 38000\n' >"$ROOT/proc/shell-temp"
+run_qc 'sd_shell_apply 30'
+chk "idx 格式探测并缓存" "$(tr -d ' \r\n' <"$BASE/data/run/shell.fmt")" "idx"
+chk "idx 格式写入 9 30000" "$(tr -d '\r\n' <"$ROOT/proc/shell-temp")" "9 30000"
+
+setup
+printf '38000\n' >"$ROOT/proc/shell-temp"
+run_qc 'sd_shell_apply 30'
+chk "plain 格式探测并缓存" "$(tr -d ' \r\n' <"$BASE/data/run/shell.fmt")" "plain"
+chk "plain 格式写入 30000" "$(tr -d ' \r\n' <"$ROOT/proc/shell-temp")" "30000"
+
+# 缓存生效验证：run/shell.fmt 已是 name 时不因文件内容改写而重判
+printf '0 38000\n' >"$ROOT/proc/shell-temp"
+printf 'name\n' >"$BASE/data/run/shell.fmt"
+chk "复用 shell.fmt 缓存" "$(run_qc 'sd_shell_fmt_detect; printf "%s" "$_sd_sh_fmt"')" "name"
+
+# 归零时不写 /proc/shell-temp，避免进低温保护
+setup
+mkz thermal_zone0 shell_back 30000 30000
+printf '38000\n' >"$ROOT/proc/shell-temp"
+run_qc 'sd_shell_apply 0'
+chk "归零不写 proc/shell-temp" "$(tr -d ' \r\n' <"$ROOT/proc/shell-temp")" "38000"
+chk "归零 emul_temp 写 0" "$(tr -d ' \r\n' <"$ROOT/zones/thermal_zone0/emul_temp")" "0"
+
+echo "[7] 壳温三路识别与回读校验 (<=2℃ 容差)"
+setup
+mkz thermal_zone0 shell_back 38000 0
+run_qc 'sd_shell_apply 30'
+chk "emul_temp 写入 30000" "$(tr -d ' \r\n' <"$ROOT/zones/thermal_zone0/emul_temp")" "30000"
+st=$(tr -d '\r\n' <"$BASE/data/run/shell.state")
+echo "$st" | grep -q 'ok=0' && echo "$st" | grep -q 'why=no_effect' \
+    && ok "temp 未降时 ok=0 why=no_effect" || bad "未压住判定错: $st"
+
+printf '30000\n' >"$ROOT/zones/thermal_zone0/temp"
+run_qc 'sd_shell_apply 30'
+st=$(tr -d '\r\n' <"$BASE/data/run/shell.state")
+echo "$st" | grep -q 'ok=1' && echo "$st" | grep -q 'why=ok' \
+    && ok "temp=30000 时 ok=1 why=ok" || bad "压住判定错: $st"
+
+printf '32000\n' >"$ROOT/zones/thermal_zone0/temp"
+run_qc 'sd_shell_apply 30'
+st=$(tr -d '\r\n' <"$BASE/data/run/shell.state")
+echo "$st" | grep -q 'ok=1' && echo "$st" | grep -q 'why=ok' \
+    && ok "temp=32000 (<=2℃ 容差) 时 ok=1 why=ok" || bad "2℃ 容差判定错: $st"
+
+printf '33000\n' >"$ROOT/zones/thermal_zone0/temp"
+run_qc 'sd_shell_apply 30'
+st=$(tr -d '\r\n' <"$BASE/data/run/shell.state")
+echo "$st" | grep -q 'ok=0' && echo "$st" | grep -q 'why=no_effect' \
+    && ok "temp=33000 (>2℃) 时 ok=0 why=no_effect" || bad "超容差判定错: $st"
+
+echo "[8] 同目标复检：压住后被外部改回能察觉并重写"
+setup
+mkz thermal_zone0 shell_back 30000 0
+run_qc '
+    sd_shell_apply 30
+    printf "39000\n" >"$ROOT/zones/thermal_zone0/temp"
+    printf "0\n" >"$ROOT/zones/thermal_zone0/emul_temp"
+    sd_shell_apply 30
+'
+chk "被改回 39000 后重新写 emul_temp=30000" "$(tr -d ' \r\n' <"$ROOT/zones/thermal_zone0/emul_temp")" "30000"
+st=$(tr -d '\r\n' <"$BASE/data/run/shell.state")
+echo "$st" | grep -q 'ok=0' && echo "$st" | grep -q 'why=no_effect' \
+    && ok "复检失败写回 shell.state ok=0 why=no_effect" || bad "复检状态错: $st"
+
+echo "[9] 连字符 shell-back 识别与最热一路判定"
+setup
+mkz thermal_zone0 shell-back 31000 0
+chk "shell-back 被 sd_shell_scan 识别 (_sd_sh_n=1)" \
+    "$(run_qc 'sd_shell_scan; printf "%s" "$_sd_sh_n"')" "1"
+mkz thermal_zone1 shell_front 28000 0
+mkz thermal_zone2 shell_frame 35000 0
+chk "三路取最热 35℃" \
+    "$(run_qc '_sd_scanned=0; sd_zone_scan; sd_shell_reads >/dev/null; printf "%s" "$_sd_sh_max"')" "35"
+
+echo "[10] sd_pwr_cause 5 态归因与 (cur, cause) 去重"
+setup; sed -i 's/temp_mode=static/temp_mode=off/' "$BASE/data/state.conf"
+chk "temp_mode=off → spoof_off" "$(run_qc 'sd_pwr_cause 6; printf "%s" "$_sd_pwr_cause"')" "spoof_off"
+
+setup
+chk "cool=0 → ok" "$(run_qc 'sd_pwr_cause 0; printf "%s" "$_sd_pwr_cause"')" "ok"
+chk "cool=1 → low_power" "$(run_qc 'sd_pwr_cause 1; printf "%s" "$_sd_pwr_cause"')" "low_power"
+
+mkdir -p "$BASE/data/run"
+printf 'ok=0 why=no_effect fmt=none up=10 max=38\n' >"$BASE/data/run/shell.state"
+chk "cool=6 且 ok=0 → spoof_failed" "$(run_qc 'sd_pwr_cause 6; printf "%s" "$_sd_pwr_cause"')" "spoof_failed"
+
+printf 'ok=1 why=ok fmt=none up=10 max=30\n' >"$BASE/data/run/shell.state"
+chk "cool=6 且 ok=1 → thermal" "$(run_qc 'sd_pwr_cause 6; printf "%s" "$_sd_pwr_cause"')" "thermal"
+
+# 同档位 cool=6 但归因由 thermal 变为 spoof_failed 时应再次记录并告警
+setup; mkdir -p "$BASE/data/run"
+setcool 6
+printf 'ok=1 why=ok fmt=none up=10 max=30\n' >"$BASE/data/run/shell.state"
+run_qc '
+    sd_cool_tick
+    printf "ok=0 why=no_effect fmt=none up=11 max=38\n" >"$SD_DATA/run/shell.state"
+    sd_cool_tick
+'
+chk "cool 不变但 cause 变化时记录 2 条" "$(logc)" "2"
+grep -q 'cause=spoof_failed' "$BASE/data/log.txt" && ok "日志记录 spoof_failed" || bad "缺 spoof_failed"
+
+echo "[11] hot_cutoff (42-55℃) 与 state.conf dyn→static 兼容"
+setup
+cat >"$BASE/data/state.conf" <<'EOF'
+temp_mode=dyn
+shell_temp=30
+hot_cutoff=45
+log_level=3
+EOF
+mkz thermal_zone0 shell_back 30000 30000
+setb temp 46000
+run_qc '
+    sd_hot_cutoff_chk
+    printf "cut1=%s emul=%s\n" "$_sd_hot_cut" "$(tr -d " \r\n" <"$ROOT/zones/thermal_zone0/emul_temp")"
+    printf "41000\n" >"$SD_PS/battery/temp"
+    sd_hot_cutoff_chk
+    printf "cut2=%s\n" "$_sd_hot_cut"
+' >"$BASE/hc.out"
+grep -q 'cut1=1 emul=0' "$BASE/hc.out" && ok "hot_cutoff 46>=45 触发并归零 emul_temp" || bad "hot_cutoff 触发错: $(cat "$BASE/hc.out")"
+grep -q 'cut2=0' "$BASE/hc.out" && ok "hot_cutoff 41<=42 滞回解除" || bad "hot_cutoff 滞回错: $(cat "$BASE/hc.out")"
+chk "dyn 兼容不清空 state.conf" "$(run_qc 'sd_state_get temp_mode')" "dyn"
+chk "dyn 下 sd_pwr_cause 不误判 spoof_off" "$(run_qc 'sd_pwr_cause 0; printf "%s" "$_sd_pwr_cause"')" "ok"
+
 # ---------------------------------------------------------------- 熔断残留
-# 熔断（sd_sentinel_guard / sd_guard_read_v / sd_batt_guard_v / sd_batt_best_v /
-# sd_sentinel_best_v）在 3.1.0 移除，但函数体一直留着，连注释都在讲"为什么熔断
-# 要取高值"。3.1.8 删干净，这里守住，别让谁再顺手加回来。
 _stale=""
 for _f in sd_sentinel_guard sd_guard_read_v sd_batt_guard_v sd_batt_best_v \
           sd_sentinel_best_v SD_BATT_HARD SD_UNLOCK_HARD; do

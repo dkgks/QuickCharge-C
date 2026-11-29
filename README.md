@@ -7,14 +7,15 @@
 ## 核心特性
 
 - **原生 `qcmon` ARM64 守护进程**：由 C 实现主循环与传感器读取，显著降低 Shell 子进程频繁 `fork` 带来的能耗与延迟。
-- **壳温伪装与物理高温断开（Fork 新增）**：默认 `charge` 模式（基准 `30℃`，可调 `20–33℃`）；支持 `hot_cutoff`（`off` 或 `42–55℃`），超温恢复真实温控并在降温 `3℃` 后自动重接。
+- **壳温伪装与闭环回读校验**：默认 `charge` 模式（基准 `30℃`，可调 `20–33℃`）；自动识别 `/proc/shell-temp` 格式（`idx` / `name` / `plain` 并缓存至 `run/shell.fmt`），支持三传感器（`shell_front` / `shell_frame` / `shell_back` 含连字符）回读校验（`<=2℃` 容差）与 `cool_down` 五态降流归因，异常时记录告警至 `run/shell.state`。
+- **物理高温断开（Fork 新增）**：支持 `hot_cutoff`（`off` 或 `42–55℃`），超温恢复真实温控并在降温 `3℃` 后自动重接。
 - **全套温控与快充解锁**：支持核温（`core` / `noncore` `20–100℃`）、电池温度（`batt` `20–45℃`）及快充电流限制解除（`unlock`）。
 - **高刷锁定与守护**：支持 `90–185Hz`（`soft` / `hard`）锁定与 `hzguard` 掉刷监控。
 - **安全与体验优化**：移除安装期弹窗；拔线时清理 `scr.fail` 并保留 `fcc.norm`。
 
 ## 快速上手
 
-1. 前往 [Releases](https://github.com/dkgks/QuickCharge-C/releases/latest) 下载 `QuickCharge-v3.1.17-c.zip`。
+1. 前往 [Releases](https://github.com/dkgks/QuickCharge-C/releases/latest) 下载 `QuickCharge-v3.1.18-c.zip`。
 2. 在 Magisk / KernelSU / APatch 中刷入模块并重启（模块内已内置经 CI 静态/交叉编译验证的 ARM64 `bin/qcmon`）。
 3. 通过 **WebUI** 或 `action.sh` / `qcmon` 命令行管理。
 

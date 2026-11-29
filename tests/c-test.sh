@@ -211,6 +211,7 @@ printf 'Charging\n' >"$ROOT/sys/class/power_supply/battery/status"
 # 插电头几秒进低温保护（锁 5V/500mA）。拔电/退出时 node 必须保持原值。
 echo "[4b] 关闭壳温模拟不改写 /proc/shell-temp"
 setup
+printf '0 33000\n' >"$ROOT/proc/shell-temp"
 state charge 30
 screen_on
 run sensor >/dev/null
@@ -421,7 +422,7 @@ n0=$(wc -l <"$BASE/data/log.txt")
 printf '3\n' >"$COOL"
 run sensor >/dev/null 2>&1
 tail -n +$((n0 + 1)) "$BASE/data/log.txt" >"$BASE/seg.txt"
-has "档位变 3 记进日志" "cool_down=3" "$BASE/seg.txt"
+has "档位变 3 记进日志" "cool=3 cause=" "$BASE/seg.txt"
 # 同档位重复刷屏只能用守护验：单次命令每次都是新进程，计数无从谈起
 printf '3\n' >"$COOL"
 printf '3000000\n' >"$CUR"
@@ -430,7 +431,7 @@ daemon_start
 sleep 12
 daemon_stop
 tail -n +$((n1 + 1)) "$BASE/data/log.txt" >"$BASE/seg.txt"
-cnt=$(grep -ac 'cool_down=3（亮屏降流标记' "$BASE/seg.txt")
+cnt=$(grep -ac 'cool=3 cause=' "$BASE/seg.txt")
 chk "守护跑两轮只记一次（同档位）" "$cnt" "1"
 
 printf '3000000\n' >"$CUR"
@@ -703,6 +704,125 @@ PATH=$_save_path
 L="$BASE/data/log.txt"
 has "qcom：识别 canoe/SM8850" "soc=SM8850(qcom)" "$L"
 has "fb 路径正确" "fb=$ROOT/sys/class/graphics/fb0/blank" "$L"
+
+echo "[23] /proc/shell-temp 格式自动识别（idx/name/plain）与缓存"
+setup
+state static 30
+printf 'shell_back:38000\n' >"$ROOT/proc/shell-temp"
+run sensor >/dev/null
+chk "name 格式探测缓存" "$(val "$BASE/data/run/shell.fmt")" "name"
+chk "name 格式写入 shell_back:30000" "$(cat "$ROOT/proc/shell-temp")" "shell_back:30000"
+
+setup
+state static 30
+printf '0 38000\n' >"$ROOT/proc/shell-temp"
+run sensor >/dev/null
+chk "idx 格式探测缓存" "$(val "$BASE/data/run/shell.fmt")" "idx"
+chk "idx 格式写入 9 30000" "$(cat "$ROOT/proc/shell-temp")" "9 30000"
+
+setup
+state static 30
+printf '38000\n' >"$ROOT/proc/shell-temp"
+run sensor >/dev/null
+chk "plain 格式探测缓存" "$(val "$BASE/data/run/shell.fmt")" "plain"
+chk "plain 格式写入 30000" "$(cat "$ROOT/proc/shell-temp")" "30000"
+
+# 缓存命中验证：不删 run/shell.fmt，仅改 proc 文件内容为 idx，应仍按缓存 plain 写入
+printf '0 38000\n' >"$ROOT/proc/shell-temp"
+run sensor >/dev/null
+chk "shell.fmt 缓存优先于重新嗅探" "$(val "$BASE/data/run/shell.fmt")" "plain"
+chk "命中缓存仍按 plain 写入" "$(cat "$ROOT/proc/shell-temp")" "30000"
+
+echo "[24] 三传感器（含连字符）<=2℃ 回读校验与外部重置重抓"
+setup
+state static 30
+printf '30000\n' >"$(z thermal_zone1)/temp"
+mkz thermal_zone8 shell_front 31000
+mkz thermal_zone9 shell_frame 32000
+mkz thermal_zone10 shell-back 30000
+run sensor >/dev/null
+has "三传感器<=2℃容差通过 ok=1" "ok=1 why=ok " "$BASE/data/run/shell.state"
+has "shell.state 记最高热点 max=32" "max=32" "$BASE/data/run/shell.state"
+
+printf '33000\n' >"$(z thermal_zone9)/temp"
+run sensor >/dev/null
+has "超2℃容差判失败 ok=0" "ok=0 why=no_effect " "$BASE/data/run/shell.state"
+has "超容差记 W [thermal]" "壳温写了但没压住" "$BASE/data/log.txt"
+
+# 目标未变但外部重置温度：守护下一拍能重新探测失败并重抓
+setup
+state static 30
+printf '30000\n' >"$(z thermal_zone1)/temp"
+mkz thermal_zone8 shell_front 31000
+mkz thermal_zone9 shell_frame 32000
+daemon_start
+sleep 6
+has "稳态回读 ok=1" "ok=1 why=ok " "$BASE/data/run/shell.state"
+printf '39000\n' >"$(z thermal_zone9)/temp"
+sleep 7
+has "外部重置后检测到 no_effect" "ok=0 why=no_effect " "$BASE/data/run/shell.state"
+has "外部重置后记录告警" "壳温写了但没压住" "$BASE/data/log.txt"
+daemon_stop
+
+echo "[25] cool_down 五态归因与 env 扩展字段"
+setup
+state static 30
+printf '30000\n' >"$(z thermal_zone1)/temp"
+printf '0\n' >"$ROOT/sys/class/oplus_chg/battery/cool_down"
+run sensor >/dev/null
+has "cool=0 归因 ok" "cool=0 cause=ok " "$BASE/data/log.txt"
+
+printf '1\n' >"$ROOT/sys/class/oplus_chg/battery/cool_down"
+run sensor >/dev/null
+has "cool=1 归因 low_power" "cool=1 cause=low_power " "$BASE/data/log.txt"
+has "low_power 立即告警" "仅 10W 充电" "$BASE/data/log.txt"
+
+printf '3\n' >"$ROOT/sys/class/oplus_chg/battery/cool_down"
+run sensor >/dev/null
+has "shell 压住时 cool=3 归因 thermal" "cool=3 cause=thermal " "$BASE/data/log.txt"
+
+printf '38000\n' >"$(z thermal_zone1)/temp"
+run sensor >/dev/null
+has "shell 没压住时 cool=3 归因 spoof_failed" "cool=3 cause=spoof_failed " "$BASE/data/log.txt"
+has "spoof_failed 立即告警" "壳温没压住，降流是它触发的" "$BASE/data/log.txt"
+
+setup
+state off 30
+sed -i 's/^log_level=.*/log_level=1/' "$BASE/data/state.conf"
+printf '3\n' >"$ROOT/sys/class/oplus_chg/battery/cool_down"
+daemon_start
+sleep 4
+daemon_stop
+L="$BASE/data/log.txt"
+has "env 记 shell-zone=1" "shell-zone=1" "$L"
+has "env 记 cool_down cause=spoof_off" "cool_down=3（.*） cause=spoof_off " "$L"
+has "env 记 why=" "why=" "$L"
+has "charge 记 cool=3 cause=spoof_off" "cool=3 cause=spoof_off " "$L"
+
+echo "[26] hot_cutoff 与 dyn->static 向后兼容回归"
+setup
+state dyn 30
+out=$(run once)
+echo "$out" | grep -q 'mode=static' && ok "dyn 兼容映射为 static" || bad "dyn 兼容失效：$out"
+
+setup
+state static 30
+printf 'hot_cutoff=45\n' >>"$BASE/data/state.conf"
+screen_on
+daemon_start
+sleep 6
+chk "高温保护未触发时 emul=30000" "$(val "$(z thermal_zone1)/emul_temp")" "30000"
+printf '46000\n' >"$ROOT/sys/class/power_supply/battery/temp"
+printf '46000\n' >"$(z thermal_zone0)/temp"
+sleep 7
+chk "超过 hot_cutoff 45℃ 撤回 emul_temp" "$(val "$(z thermal_zone1)/emul_temp")" "0"
+has "日志记高温保护触发" "高温保护触发" "$BASE/data/log.txt"
+printf '41000\n' >"$ROOT/sys/class/power_supply/battery/temp"
+printf '41000\n' >"$(z thermal_zone0)/temp"
+sleep 7
+chk "降温>=3℃ 恢复 emul_temp" "$(val "$(z thermal_zone1)/emul_temp")" "30000"
+has "日志记高温保护解除" "高温保护解除" "$BASE/data/log.txt"
+daemon_stop
 
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
