@@ -606,9 +606,8 @@ daemon_start
 sleep 4
 daemon_stop
 L="$BASE/data/log.txt"
-# 候选表与 shell 同序同数：基础 10（含 oplus_chg 的 class 链接与 virtual 实名两条）
-# + MTK 5 = 15。C 侧原来只有 8 个、MAXCURR 还卡在 12，日志两边永远对不上。
-has "存在/候选两个数都在" "charge nodes=3/10" "$L"
+# 候选表与 shell 同序同数：基础 17（含 oplus_chg 实名路径与 ColorOS bcc 节点）+ MTK 5 = 22
+has "存在/候选两个数都在" "charge nodes=3/17" "$L"
 _cn=$(sed -n 's/.*charge nodes=\([0-9][0-9]*\)\/\([0-9][0-9]*\).*/\1 \2/p' "$L" | head -1)
 case "${_cn#* }" in
     ''|0) bad "候选数恒 0（cn/ce 顺序错）：$_cn" ;;
@@ -638,7 +637,7 @@ L="$BASE/data/log.txt"
 has "nomount 激活时 env 打 nm=nomount" "nm=nomount" "$L"
 has "nomount 下按 nm.list 判存活（不误报 no）" "nm=nomount alive=yes" "$L"
 
-echo "[21] MTK 候选表：15 个（与 shell 一致，不再被 MAXCURR 截断）"
+echo "[21] MTK 候选表：22 个（与 shell 一致，不再被 MAXCURR 截断）"
 setup
 state static 30
 sed -i 's/^log_level=.*/log_level=1/' "$BASE/data/state.conf"
@@ -659,7 +658,7 @@ sleep 4
 daemon_stop
 PATH=$_save_path
 L="$BASE/data/log.txt"
-has "MTK：候选数 15" "charge nodes=3/15" "$L"
+has "MTK：候选数 22" "charge nodes=3/22" "$L"
 # 平台判定写在 [env] 里，日志能自己解释这 15 个是怎么来的
 has "MTK：平台判定有依据" "soc=?(mtk)" "$L"
 
@@ -822,6 +821,28 @@ printf '41000\n' >"$(z thermal_zone0)/temp"
 sleep 7
 chk "降温>=3℃ 恢复 emul_temp" "$(val "$(z thermal_zone1)/emul_temp")" "30000"
 has "日志记高温保护解除" "高温保护解除" "$BASE/data/log.txt"
+daemon_stop
+
+echo "[27] charge 自动电池温区伪装 + ColorOS bcc_current + cool_down batt="
+setup
+state charge 30
+sed -i 's/^log_level=.*/log_level=1/' "$BASE/data/state.conf"
+printf '36000\n' >"$ROOT/sys/class/power_supply/battery/temp"
+printf '36000\n' >"$(z thermal_zone0)/temp"
+screen_on
+daemon_start
+sleep 6
+chk "charge 模式 36℃ 自动伪装电池温区 30℃" "$(val "$(z thermal_zone0)/temp")" "30000"
+has "cool_down 日志带 batt= 字段" "batt=36/30" "$BASE/data/log.txt"
+printf '43000\n' >"$ROOT/sys/class/power_supply/battery/temp"
+sleep 7
+chk "物理电池 >=42℃ 撤销伪装恢复真实温区" "$(val "$(z thermal_zone0)/temp")" "36000"
+printf '36000\n' >"$ROOT/sys/class/power_supply/battery/temp"
+sleep 7
+chk "物理电池降温 <=39℃ 重新伪装 30℃" "$(val "$(z thermal_zone0)/temp")" "30000"
+printf 'Discharging\n' >"$ROOT/sys/class/power_supply/battery/status"
+sleep 7
+chk "拔电时撤销电池温区伪装" "$(val "$(z thermal_zone0)/temp")" "36000"
 daemon_stop
 
 echo

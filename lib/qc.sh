@@ -33,6 +33,7 @@ SD_SHELL_TEMP="${SD_SHELL_TEMP:-/proc/shell-temp}"
 SD_BL="${SD_BL:-/sys/class/backlight}"
 SD_FB="${SD_FB:-/sys/class/graphics/fb0/blank}"
 SD_OPLUS_CHG="${SD_OPLUS_CHG:-/sys/class/oplus_chg/battery}"
+SD_OPLUS_USB="${SD_OPLUS_USB:-${SD_OPLUS_CHG%/*}/usb}"
 SD_MTK_CMD="${SD_MTK_CMD:-/proc/mtk_battery_cmd}"
 SD_VOTABLE="${SD_VOTABLE:-/proc/oplus-votable}"
 
@@ -158,9 +159,28 @@ qc_up() {
     printf '%s' "${_sd_rv:-0}"
 }
 
+qc_boot_id() {
+    if [ -n "${SD_BOOT_ID:-}" ]; then
+        printf '%s' "$SD_BOOT_ID"
+        return 0
+    fi
+    local _b=""
+    read -r _b 2>/dev/null </proc/sys/kernel/random/boot_id || _b=""
+    _b=${_b%% *}
+    [ -n "$_b" ] && printf '%s' "$_b"
+}
+
 qc_phase_fresh() {
-    local f="${1:-$SD_DATA/phase.pfs}" up now
+    local f="${1:-$SD_DATA/phase.pfs}" up now f_boot cur_boot
     [ -f "$f" ] || return 1
+    f_boot=$(sed -n 's/.*boot=\([^[:space:]]*\).*/\1/p' "$f" 2>/dev/null | head -1)
+    if [ -n "$f_boot" ]; then
+        cur_boot=$(qc_boot_id)
+        if [ -n "$cur_boot" ]; then
+            [ "$f_boot" = "$cur_boot" ]
+            return $?
+        fi
+    fi
     up=$(sed -n 's/^up=\([0-9]\{1,\}\).*/\1/p' "$f" 2>/dev/null | head -1)
     [ -n "$up" ] || up=$(sed -n 's/.*[[:space:]]up=\([0-9]\{1,\}\).*/\1/p' "$f" 2>/dev/null | head -1)
     if [ -z "$up" ]; then
@@ -177,7 +197,7 @@ qc_phase_fresh() {
 
 sd_log_reset() {
     rm -f "$SD_LOG" "$SD_OLD" 2>/dev/null
-    printf 'up=%s\n' "$(qc_up)" >"$SD_LOG_UP" 2>/dev/null
+    printf 'up=%s boot=%s\n' "$(qc_up)" "$(qc_boot_id)" >"$SD_LOG_UP" 2>/dev/null
     return 0
 }
 
@@ -318,14 +338,23 @@ sd_dump_env() {
     qc_overrides_state_fill
     _ovalive=$_qc_mnt_state
     [ "$_ovn" -eq 0 ] && [ "$_ovnm" = bind ] && _ovalive="-"
-    _sd_emit I env "overrides=$_ovn mounts=$_ovm nm=$_ovnm alive=$_ovalive"
+    _sd_emit I env "overrides=$_ovn mounts=$_ovm nm=$_ovnm alive=$_ovalive(${_qc_mnt_hit:-0}/${_qc_mnt_all:-0}${_qc_mnt_why:+，$_qc_mnt_why})"
+    if [ -f "$SD_DATA/phase.pfs" ]; then
+        local _pfs _pstep _pb
+        qc_phase_fresh "$SD_DATA/phase.pfs" && _pfs=fresh || _pfs=stale
+        _pstep=$(sed -n 's/^.*step=\([A-Za-z-]*\).*/\1/p' "$SD_DATA/phase.pfs" 2>/dev/null | head -1)
+        _pb=$(qc_boot_id)
+        _sd_emit I env "phase=$_pfs（step=${_pstep:-?} boot=${_pb:-?}）"
+    fi
 
     # 下面三行是「一次定位」的关键：协议、屏幕、FCC 三处判定的原始输入。
     # 没有它们，日志里只能看到结论（公有快充 / scr=0 / 写不进去），看不出为什么。
-    local et ert ev ec
-    sd_read1 "$SD_PS/usb/type" && et=$_sd_rv
-    sd_read1 "$SD_PS/usb/real_type" && ert=$_sd_rv
-    sd_read1 "$SD_OPLUS_CHG/voocchg_ing" && ev=$_sd_rv
+    local et="" ert="" ev="" ec="" vp
+    sd_read1 "$SD_OPLUS_USB/type" && et=$_sd_rv || { sd_read1 "$SD_PS/usb/type" && et=$_sd_rv; }
+    sd_read1 "$SD_OPLUS_USB/real_type" && ert=$_sd_rv || { sd_read1 "$SD_PS/usb/real_type" && ert=$_sd_rv; }
+    for vp in "$SD_OPLUS_CHG/voocchg_ing" "$SD_OPLUS_USB/voocchg_ing" "$SD_PS/battery/voocchg_ing"; do
+        sd_read1 "$vp" && { ev=$_sd_rv; break; }
+    done
     sd_read1 "$SD_OPLUS_CHG/charge_technology" && ec=$_sd_rv
     _sd_emit I env "usb type=${et:-?} real_type=${ert:-?} voocchg_ing=${ev:-?} tech=${ec:-?}"
 
@@ -334,7 +363,7 @@ sd_dump_env() {
     if sd_scr_fcc_node; then
         _sd_emit I env "fcc 节点=${_sd_sf} 目标=$(cat "$SD_FCC_NORM" 2>/dev/null || printf '未学')"
     else
-        _sd_emit I env "fcc 节点=none（只有输入侧节点 usb/current_max 之类，写它会打断 PD/VOOC 协商，不接管）"
+        _sd_emit I env "fcc 节点=none（候选：$(sd_curr_report)）"
     fi
     return 0
 }
@@ -831,13 +860,12 @@ sd_daemon_launch() {
             nohup sh "$m/service.sh" --daemon </dev/null >/dev/null 2>&1 &
         fi
         i=0
-        while [ "$i" -lt 30 ]; do
+        while [ "$i" -lt 60 ]; do
             sd_daemon_pid >/dev/null && return 0
-            sleep 0.1
+            sleep 0.15
             i=$((i + 1))
         done
         round=$((round + 1))
-        [ "$round" -lt 2 ] && sd_stale_clean >/dev/null 2>&1
     done
     if [ -d "$SD_RUN/daemon.lock" ]; then
         read -r h 2>/dev/null <"$SD_RUN/daemon.lock/pid"
@@ -914,20 +942,32 @@ sd_daemon_kick() {
 # ---------------------------------------------------------------
 sd_boot_mark() {
     mkdir -p "$SD_DATA" 2>/dev/null
-    sd_boot_ts 2>/dev/null >"$SD_DATA/.boot_id"
+    printf 'up=%s boot=%s ts=%s\n' "$(qc_up)" "$(qc_boot_id)" "$(sd_boot_ts)" >"$SD_DATA/.boot_id" 2>/dev/null
     return 0
 }
 
-# 本次开机的 post-fs-data 跑过没有。开机时刻由 uptime 反推，同一轮里稳定，
-# 两次算出来只会差 1s 以内；连续两次开机不可能只隔 15s，所以直接比时间戳。
+# 本次开机的 post-fs-data 跑过没有：优先比内核 boot_id，缺失时再按 phase up/开机时刻比。
 sd_boot_seen() {
-    local cur old d
+    local f="$SD_DATA/.boot_id" raw old cur d f_boot cur_boot
+    [ -f "$f" ] || return 1
+    f_boot=$(sed -n 's/.*boot=\([^[:space:]]*\).*/\1/p' "$f" 2>/dev/null | head -1)
+    if [ -n "$f_boot" ]; then
+        cur_boot=$(qc_boot_id)
+        if [ -n "$cur_boot" ]; then
+            [ "$f_boot" = "$cur_boot" ]
+            return $?
+        fi
+    fi
+    if grep -q '^up=' "$f" 2>/dev/null; then
+        qc_phase_fresh "$f"
+        return $?
+    fi
     cur=$(sd_boot_ts)
     case "$cur" in ''|*[!0-9]*) return 0 ;; esac
     [ "$cur" -gt 0 ] || return 0
     # 用 cat 而不是 <file：文件不在时重定向本身就会往 stderr 甩一行
     # "cannot open"，2>/dev/null 压不住（它在重定向之后才生效）
-    old=$(cat "$SD_DATA/.boot_id" 2>/dev/null | tr -d '\r\n')
+    old=$(cat "$f" 2>/dev/null | tr -d '\r\n')
     case "$old" in ''|*[!0-9]*) return 1 ;; esac
     d=$((cur - old))
     [ "$d" -lt 0 ] && d=$((-d))
@@ -2049,6 +2089,9 @@ sd_shell_emul() {
 _sd_batt_sp_last=""
 _sd_batt_sp_on=0
 _sd_batt_sp_hold=0
+_sd_charge_batt_sp=0
+_sd_charge_batt_hot=0
+_sd_batt_sp_real=""
 
 sd_spoof_batt_off() {
     local e z t n=0
@@ -2062,7 +2105,54 @@ sd_spoof_batt_off() {
     done
     _sd_batt_sp_last=""
     _sd_batt_sp_on=0
+    _sd_charge_batt_sp=0
     [ "$n" -gt 0 ] && sd_dbg thermal "撤销电池温区伪装 $n 个"
+    return 0
+}
+
+sd_charge_batt_spoof() {
+    local want real tgt
+    [ "${_st_temp_mode:-}" = charge ] || return 0
+    want=$(sd_state_get batt_spoof off)
+    case "$want" in ''|off|0) ;; *) return 0 ;; esac
+
+    if ! sd_batt_real_v; then
+        _sd_batt_sp_real=""
+        return 0
+    fi
+    real=$_sd_rv
+    _sd_batt_sp_real=$real
+
+    if [ "$_sd_charge_batt_hot" = 1 ]; then
+        if [ "$real" -le 39 ]; then
+            _sd_charge_batt_hot=0
+        else
+            [ "${_sd_charge_batt_sp:-0}" = 1 ] && sd_spoof_batt_off
+            return 0
+        fi
+    fi
+
+    if [ "$real" -ge 42 ]; then
+        _sd_charge_batt_hot=1
+        [ "${_sd_charge_batt_sp:-0}" = 1 ] && sd_spoof_batt_off
+        return 0
+    fi
+
+    _sd_clamp "${_st_shell_temp:-30}" 20 33 30
+    tgt=$_sd_rv
+    [ "$tgt" -gt 34 ] && tgt=34
+
+    if [ "$real" -le "$tgt" ]; then
+        [ "${_sd_charge_batt_sp:-0}" = 1 ] && [ "$real" -lt "$tgt" ] && sd_spoof_batt_off
+        return 0
+    fi
+
+    [ "$tgt" = "$_sd_batt_sp_last" ] && [ "${_sd_batt_sp_on:-0}" = 1 ] && { _sd_charge_batt_sp=1; return 0; }
+    if sd_spoof_apply batt "$tgt" >/dev/null 2>&1; then
+        _sd_batt_sp_last=$tgt
+        _sd_batt_sp_on=1
+        _sd_charge_batt_sp=1
+    fi
     return 0
 }
 
@@ -2071,6 +2161,7 @@ sd_batt_sp_guard() {
     want=$(sd_state_get batt_spoof off)
     case "$want" in
         ''|off|0)
+            [ "${_st_temp_mode:-}" = charge ] && [ "${_sd_charge_batt_sp:-0}" = 1 ] && return 0
             [ "${_sd_batt_sp_on:-0}" = 1 ] && sd_spoof_batt_off
             return 0 ;;
         *[!0-9]*) return 0 ;;
@@ -2516,19 +2607,58 @@ sd_mm_name() {
     esac
 }
 
+SD_NM_META="$SD_RUN/nm.meta"
+
 sd_nm_bin() {
-    local adb="${SD_ADB:-/data/adb}" b
+    local adb="${SD_ADB:-/data/adb}" b m
     for b in \
         "$adb/modules/meta-nomount/bin/arm64-v8a/nomount" \
         "$adb/modules/meta-nomount/bin/arm64/nomount" \
         "$adb/modules/nomount/bin/arm64-v8a/nomount" \
-        "$adb/modules/nomount/bin/arm64/nomount"
+        "$adb/modules/nomount/bin/arm64/nomount" \
+        "$adb/modules/meta-nomount/nm" \
+        "$adb/modules/nomount/nm"
     do
         [ -x "$b" ] && { _sd_rv=$b; return 0; }
     done
-    b=$(command -v nomount 2>/dev/null)
-    [ -n "$b" ] && [ -x "$b" ] && { _sd_rv=$b; return 0; }
+    for m in meta-nomount nomount; do
+        for b in "$adb/modules/$m"/nm* "$adb/modules/$m"/bin/*/nm* "$adb/modules/$m"/bin/*/nomount; do
+            [ -x "$b" ] && { _sd_rv=$b; return 0; }
+        done
+    done
+    for b in nm nomount; do
+        b=$(command -v "$b" 2>/dev/null)
+        [ -n "$b" ] && [ -x "$b" ] && { _sd_rv=$b; return 0; }
+    done
     return 1
+}
+
+sd_nm_meta_rescan() {
+    local cur="$SD_RUN/nm.meta.new" rel
+    : >"$cur" 2>/dev/null || return 1
+    [ -s "$SD_NM_LIST" ] || return 0
+    while IFS= read -r rel; do
+        case "$rel" in ''|*..*) continue ;; esac
+        [ -e "/$rel" ] || continue
+        if [ -f "$SD_NM_ROOT/$rel" ]; then
+            printf '%s\n' "$rel" >>"$cur"
+        fi
+    done <"$SD_NM_LIST"
+    if [ -s "$SD_NM_META" ] && command -v cmp >/dev/null 2>&1; then
+        cmp -s "$SD_NM_META" "$cur" 2>/dev/null && { rm -f "$cur" 2>/dev/null; return 1; }
+    fi
+    return 0
+}
+
+sd_nm_needs_inject() {
+    sd_nm_active || return 1
+    [ -s "$SD_NM_LIST" ] || return 1
+    [ -s "$SD_NM_META" ] || return 0
+    sd_nm_meta_rescan
+    case $? in
+        0) rm -f "$SD_RUN/nm.meta.new" 2>/dev/null; return 0 ;;
+        *) rm -f "$SD_RUN/nm.meta.new" 2>/dev/null; return 1 ;;
+    esac
 }
 
 sd_nm_mirror() {
@@ -2589,19 +2719,55 @@ sd_nm_mirror() {
 }
 
 sd_nm_reload() {
-    local b
+    local b rel ok=0
     sd_nm_bin || return 1
     b=$_sd_rv
+    case "${b##*/}" in
+        nm|nm-*)
+            if [ -s "$SD_NM_META" ]; then
+                while IFS= read -r rel; do
+                    case "$rel" in ''|*..*) continue ;; esac
+                    "$b" del "/$rel" >/dev/null 2>&1
+                done <"$SD_NM_META"
+            fi
+            if [ -s "$SD_NM_LIST" ]; then
+                : >"$SD_NM_META.tmp" 2>/dev/null
+                while IFS= read -r rel; do
+                    case "$rel" in ''|*..*) continue ;; esac
+                    [ -f "$SD_NM_ROOT/$rel" ] && [ -e "/$rel" ] || continue
+                    if "$b" add "$SD_NM_ROOT/$rel" "/$rel" >/dev/null 2>&1; then
+                        printf '%s\n' "$rel" >>"$SD_NM_META.tmp"
+                        ok=1
+                    fi
+                done <"$SD_NM_LIST"
+                mv -f "$SD_NM_META.tmp" "$SD_NM_META" 2>/dev/null
+            else
+                : >"$SD_NM_META" 2>/dev/null
+                ok=1
+            fi
+            [ "$ok" = 1 ] && return 0
+            ;;
+    esac
     if command -v timeout >/dev/null 2>&1; then
-        timeout 30 "$b" reload >/dev/null 2>&1 && return 0
+        timeout 30 "$b" reload >/dev/null 2>&1 && { cp -f "$SD_NM_LIST" "$SD_NM_META" 2>/dev/null; return 0; }
     else
-        "$b" reload >/dev/null 2>&1 && return 0
+        "$b" reload >/dev/null 2>&1 && { cp -f "$SD_NM_LIST" "$SD_NM_META" 2>/dev/null; return 0; }
     fi
     return 1
 }
 
 sd_nm_purge() {
-    local rel
+    local rel b=""
+    sd_nm_bin && b=$_sd_rv
+    if [ -n "$b" ] && [ -s "$SD_NM_META" ]; then
+        case "${b##*/}" in
+            nm|nm-*)
+                while IFS= read -r rel; do
+                    case "$rel" in ''|*..*) continue ;; esac
+                    "$b" del "/$rel" >/dev/null 2>&1
+                done <"$SD_NM_META" ;;
+        esac
+    fi
     if [ -s "$SD_NM_LIST" ]; then
         while IFS= read -r rel; do
             case "$rel" in ''|*..*) continue ;; esac
@@ -2609,6 +2775,7 @@ sd_nm_purge() {
         done <"$SD_NM_LIST"
     fi
     : >"$SD_NM_LIST" 2>/dev/null
+    : >"$SD_NM_META" 2>/dev/null
     find "$SD_NM_ROOT" -type d -empty -delete 2>/dev/null
     sd_nm_active && sd_nm_reload && sd_info mount "已从 NoMount 撤下覆盖层"
     return 0
@@ -2639,13 +2806,23 @@ sd_mount_overrides() {
     # rc=2 既可能是镜像真写失败，也可能只是没有覆盖文件可镜像。后者在源配置
     # 缺失的机器上每轮都会遇到，不该报"写入失败"。先数一遍产物用来区分。
     total=$(find "$SD_OVERRIDES" -type f 2>/dev/null | wc -l | tr -d ' ')
+    case "$total" in ''|*[!0-9]*) total=0 ;; esac
+    if [ "$total" -eq 0 ]; then
+        sd_umount_overrides
+        sd_info mount "本次无有效覆盖产物，跳过挂载"
+        return 0
+    fi
 
     if sd_nm_active; then
         sd_nm_mirror
         case $? in
             1)
                 : >"$SD_MOUNTS" 2>/dev/null
-                sd_info mount "已交给 NoMount（内容原地更新，无挂载）"
+                if sd_nm_needs_inject && sd_nm_reload; then
+                    sd_info mount "已交给 NoMount 重新注入，$(wc -l <"$SD_NM_LIST" 2>/dev/null | tr -d ' ') 个文件，无挂载"
+                else
+                    sd_info mount "已交给 NoMount（内容原地更新，无挂载）"
+                fi
                 return 0 ;;
             0)
                 : >"$SD_MOUNTS" 2>/dev/null
@@ -2949,6 +3126,7 @@ SD_SCR_NODE=""
 SD_SCR_ORIG="$SD_RUN/scr.orig"
 SD_SCR_WAY="$SD_RUN/scr.way"
 SD_SCR_FAIL="$SD_RUN/scr.fail"
+SD_SCR_BAD="$SD_RUN/scr.bad"
 SD_FCC_NORM="$SD_RUN/fcc.norm"
 SD_FCC_NORM_NODE="$SD_RUN/fcc.node"
 _sd_scr_on=0
@@ -2956,6 +3134,19 @@ _sd_scr_way=""
 _sd_scr_log=""
 _sd_scr_cur=0
 _sd_scr_node=""
+
+sd_scr_node_bad() {
+    [ -s "$SD_SCR_BAD" ] || return 1
+    grep -Fxq "$1" "$SD_SCR_BAD" 2>/dev/null
+}
+
+sd_scr_mark_bad() {
+    local p="$1"
+    [ -n "$p" ] || return 0
+    sd_scr_node_bad "$p" && return 0
+    mkdir -p "$SD_RUN" 2>/dev/null
+    printf '%s\n' "$p" >>"$SD_SCR_BAD" 2>/dev/null
+}
 
 sd_scr_node() {
     if [ -n "$SD_SCR_NODE" ]; then
@@ -2986,15 +3177,13 @@ sd_scr_is_input() {
 sd_scr_fcc_node() {
     _sd_curr_prepare
     local n pref
-    # 优先级：电池侧 FCC → 电池侧 current_max → 欧加 chg_current_max。
-    # 3.0.3 及更早把 usb/current_max 当兜底，那是 USB 端口能力上限（PD 协商用，
-    # 常见固定 2000mA），往里写会让充电器重新协商，实测 OPPO/一加从 60W 掉到
-    # 37W，用户看到的就是「功率锁 30W」。宁可判定不支持，也不碰输入侧节点。
-    for pref in constant_charge_current_max battery/current_max chg_current_max; do
+    for pref in constant_charge_current_max battery/current_max chg_current_max \
+                bcc_current bcc_max normal_current_now charge_control_limit; do
         for n in $_sd_curr_nodes; do
             case "$n" in
                 *"$pref"*)
                     sd_scr_is_input "$n" && continue
+                    sd_scr_node_bad "$n" && continue
                     [ -e "$n" ] && { _sd_sf=$n; return 0; }
                     ;;
             esac
@@ -3002,6 +3191,7 @@ sd_scr_fcc_node() {
     done
     for n in $_sd_curr_nodes; do
         sd_scr_is_input "$n" && continue
+        sd_scr_node_bad "$n" && continue
         case "$n" in
             */current_max|*/constant_charge_current) [ -e "$n" ] && { _sd_sf=$n; return 0; } ;;
         esac
@@ -3019,11 +3209,11 @@ sd_scr_read_ma() {
 }
 
 sd_scr_learn() {
-    local v old=0 nprev=""
+    local min_ma="${1:-500}" v old=0 nprev=""
     sd_scr_fcc_node || return 1
     sd_scr_read_ma "$_sd_sf" || return 1
     v=$_sd_rv
-    [ "$v" -ge 500 ] || return 1
+    [ "$v" -ge "$min_ma" ] || return 1
     [ "$v" -gt 12000 ] && v=12000
     # 基线必须绑在节点上：换了节点（例如从 usb/current_max 换到电池侧 FCC）
     # 就把旧基线作废重学，否则会拿旧节点的历史最大值去压新节点。
@@ -3104,12 +3294,12 @@ sd_scr_apply() {
     fi
     _sd_curr_unit "$_sd_sf" "$raw"
     if [ "$_sd_unit" = ua ]; then
-        printf '%s\n' "$((tgt * 1000))" >"$_sd_sf" 2>/dev/null
+        printf '%s\n' "$((tgt * 1000))" >"$_sd_sf" 2>/dev/null || { sd_scr_mark_bad "$_sd_sf"; return 1; }
     else
-        printf '%s\n' "$tgt" >"$_sd_sf" 2>/dev/null
+        printf '%s\n' "$tgt" >"$_sd_sf" 2>/dev/null || { sd_scr_mark_bad "$_sd_sf"; return 1; }
     fi
-    sd_scr_read_ma "$_sd_sf" || return 1
-    [ "$_sd_rv" -ge $((tgt * 8 / 10)) ] || return 1
+    sd_scr_read_ma "$_sd_sf" || { sd_scr_mark_bad "$_sd_sf"; return 1; }
+    [ "$_sd_rv" -ge $((tgt * 8 / 10)) ] || { sd_scr_mark_bad "$_sd_sf"; return 1; }
     _sd_scr_on=1; _sd_scr_way=fcc
     printf 'fcc\n' >"$SD_SCR_WAY" 2>/dev/null
     rm -f "$SD_SCR_FAIL" 2>/dev/null
@@ -3151,7 +3341,13 @@ sd_scr_release() {
 
 sd_scr_state() {
     [ "$(sd_state_get temp_mode off)" = off ] && { printf 'disabled'; return 0; }
-    [ -f "$SD_SCR_FAIL" ] && { printf 'none'; return 0; }
+    if [ -f "$SD_SCR_FAIL" ]; then
+        if sd_scr_node || sd_scr_fcc_node; then
+            rm -f "$SD_SCR_FAIL" 2>/dev/null
+        else
+            printf 'none'; return 0
+        fi
+    fi
     if [ -f "$SD_SCR_WAY" ]; then
         local w=""
         read -r w 2>/dev/null <"$SD_SCR_WAY"
@@ -3189,22 +3385,19 @@ sd_scr_tick() {
                _sd_scr_fail_at=0
                [ "$_sd_scr_log" = fail ] && _sd_scr_log=""
            fi
+           rm -f "$SD_SCR_BAD" 2>/dev/null
            return 0 ;;
     esac
 
     if [ "$_sd_screen_on" = 0 ]; then
-        # 息屏只更新基准（记录驱动在息屏放开的峰值），不写任何节点。
-        # 驱动在息屏边界会自己把 FCC 放开到协议允许的峰值，模块这时候写回
-        # 等于替驱动踩刹车：实测 OPPO/一加 60W 直接掉到 30W 档，而且压住之后
-        # 驱动没机会放开，基准也就永远学不到真实峰值（2.9.73 起的回退）。
-        # 内核参数那条一写就是「永久忽略屏幕」，息屏还原给驱动走正常 FCC。
-        sd_scr_learn
+        sd_scr_learn 500
         if sd_scr_node && sd_scr_active; then
             sd_scr_release; _sd_scr_log=""
         fi
         return 0
     fi
 
+    sd_scr_learn 2500
     # 不设温度闸：亮屏就接管，直到没在充电为止。
 
     sd_scr_apply
@@ -3231,12 +3424,10 @@ sd_scr_tick() {
             sd_scr_active && sd_scr_release
             if [ "$_sd_screen_on" = 1 ]; then
                 # 状态变了记一条；一直不支持就每 30 分钟兜底一条。
-                # 按轮记会把日志占满（3.1.13 实测 78 条），按「只记一次」又会
-                # 让后来看日志的人以为这事早就过去了。
                 now=$(date +%s)
                 if [ "$_sd_scr_log" != "fail" ] || \
                    [ $((now - ${_sd_scr_fail_at:-0})) -ge 1800 ]; then
-                    sd_warn charge "亮屏快充：本机不支持（无屏幕状态参数，也没有电池侧电流节点）"
+                    sd_warn charge "亮屏快充：本机不支持（无屏幕状态参数，也没有支持的 FCC 节点；候选：$(sd_curr_report)）"
                     _sd_scr_log=fail
                     _sd_scr_fail_at=$now
                 fi
@@ -3260,7 +3451,7 @@ _sd_curr_unit() {
             ;;
     esac
     case "$p" in
-        */oplus_chg/*|*/input_current_limit|*/charger/current_max) _sd_unit=ma ;;
+        */oplus_chg/*|*/input_current_limit|*/charger/current_max|*/bcc_current|*/bcc_max|*/normal_current_now) _sd_unit=ma ;;
         *) _sd_unit=ua ;;
     esac
 }
@@ -3283,13 +3474,20 @@ _sd_curr_prepare() {
         _sd_curr_nodes="$SD_PS/battery/constant_charge_current_max \
 $SD_PS/battery/constant_charge_current \
 $SD_PS/battery/current_max \
+$SD_PS/battery/bcc_current \
+$SD_PS/battery/bcc_max \
+$SD_PS/battery/charge_control_limit \
 $SD_PS/main/constant_charge_current_max \
 $SD_PS/bms/current_max \
 $SD_PS/usb/current_max \
 $SD_OPLUS_CHG/chg_current_max \
 $SD_OPLUS_CHG/current_max \
+$SD_OPLUS_CHG/bcc_current \
+$SD_OPLUS_CHG/bcc_max \
+$SD_OPLUS_CHG/normal_current_now \
 /sys/devices/virtual/oplus_chg/battery/chg_current_max \
-/sys/devices/virtual/oplus_chg/battery/current_max"
+/sys/devices/virtual/oplus_chg/battery/current_max \
+/sys/devices/virtual/oplus_chg/battery/bcc_current"
         if [ "$_sd_plat" = mtk ]; then
             _sd_curr_nodes="$SD_PS/battery/input_current_limit \
 $SD_PS/charger/current_max \
@@ -3303,12 +3501,25 @@ $_sd_curr_nodes"
     return 0
 }
 
+sd_curr_report() {
+    _sd_curr_prepare
+    local n out="" v
+    for n in $_sd_curr_nodes; do
+        [ -e "$n" ] || continue
+        v="?"
+        sd_read1 "$n" && v=$_sd_rv
+        out="${out:+$out }${n}=${v:-?}"
+    done
+    printf '%s' "${out:-无命中}"
+}
+
 sd_charge_tick() {
     sd_batt_status_v
     case "$_sd_rv" in
         Charging|Full) ;;
         *)
             sd_shell_emul 0
+            [ "${_sd_charge_batt_sp:-0}" = 1 ] && sd_spoof_batt_off
             _sd_last_cur=""
             _sd_last_out=0
             _sd_last_lim=""
@@ -3319,6 +3530,7 @@ sd_charge_tick() {
     # 不设电量阈值：插着电就一直伪装，充到 100% 也不再交还。
     sd_shell_target >/dev/null
     sd_shell_emul "$_sd_last_out"
+    sd_charge_batt_spoof
 }
 
 # -------------------------------------------------------------- cool_down 只读
@@ -3377,14 +3589,17 @@ sd_pwr_cause() {
 }
 
 sd_pwr_brief() {
-    local cool="${1:-?}"
-    printf 'cool=%s cause=%s shell=%s/%s' \
+    local cool="${1:-?}" br="${_sd_batt_sp_real:-}" bs="off"
+    if [ -z "$br" ] && sd_batt_real_v; then br=$_sd_rv; fi
+    [ "${_sd_batt_sp_on:-0}" = 1 ] && [ -n "${_sd_batt_sp_last:-}" ] && bs=$_sd_batt_sp_last
+    printf 'cool=%s cause=%s shell=%s/%s batt=%s/%s' \
         "$cool" "${_sd_pwr_cause:-?}" \
-        "$(sd_state_get shell_temp 30)" "${_sd_sh_st_max:-${_sd_sh_max:-?}}"
+        "$(sd_state_get shell_temp 30)" "${_sd_sh_st_max:-${_sd_sh_max:-?}}" \
+        "${br:-?}" "$bs"
 }
 
 sd_cool_tick() {
-    local cur
+    local cur prev_cause
 
     if ! sd_cool_node; then
         if [ "$_sd_cool_log" != none ]; then
@@ -3407,6 +3622,7 @@ sd_cool_tick() {
     cur=$_sd_rv
     case "$cur" in ''|*[!0-9]*) return 0 ;; esac
 
+    prev_cause=$_sd_pwr_log
     sd_pwr_cause "$cur"
     [ "$cur" = "$_sd_cool_log" ] && [ "$_sd_pwr_cause" = "$_sd_pwr_log" ] && return 0
     _sd_cool_log=$cur
@@ -3417,12 +3633,16 @@ sd_cool_tick() {
     else
         sd_info charge "$(sd_pwr_brief "$cur")（亮屏降流档位，只记录不写入）"
     fi
-    case "$_sd_pwr_cause" in
-        spoof_failed)
-            sd_warn charge "壳温没压住，降流是它触发的：target=$(sd_state_get shell_temp 30)℃ 实测=${_sd_sh_st_max:-?}℃ reason=${_sd_sh_st_why:-?}" ;;
-        low_power)
-            sd_warn charge "cool_down=1 = ColorOS 的「仅 10W 充电」开关被打开，与温度无关；关掉它才会恢复" ;;
-    esac
+    if [ "$_sd_pwr_cause" != "$prev_cause" ]; then
+        case "$_sd_pwr_cause" in
+            spoof_failed)
+                sd_warn charge "壳温没压住，降流是它触发的：target=$(sd_state_get shell_temp 30)℃ 实测=${_sd_sh_st_max:-?}℃ reason=${_sd_sh_st_why:-?}" ;;
+            low_power)
+                sd_warn charge "cool_down=1 = ColorOS 的「仅 10W 充电」开关被打开，与温度无关；关掉它才会恢复" ;;
+            thermal)
+                sd_info charge "壳温已压住但仍被降流（多为电芯 NTC 或系统阶段策略：batt=${_sd_batt_sp_real:-?}℃）" ;;
+        esac
+    fi
     return 0
 }
 
@@ -3542,7 +3762,7 @@ sd_chg_input_v() {
     local chg="${1:-1}" online="${2:--1}" raw_imax="${3:-0}"
     local p v abs best=0 babs=0
     case "$raw_imax" in ''|*[!0-9-]*) raw_imax=0 ;; esac
-    for p in "$SD_PS/usb/current_now" "$SD_PS/usb/input_current_now" \
+    for p in "$SD_OPLUS_USB/current_now" "$SD_PS/usb/current_now" "$SD_PS/usb/input_current_now" \
              "$SD_PS/usb/current_avg" "$SD_PS/usb_input/current_now" \
              "$SD_OPLUS_CHG/charger/current_now" "$SD_OPLUS_CHG/current_now" \
              "$SD_PS/charger/current_now" "$SD_PS/battery/input_current_now"; do
@@ -3605,25 +3825,34 @@ sd_chg_current_v() {
 # 用全局变量而不是命令替换，两个结果才都留得住。
 sd_chg_line_fill() {
     local cap vbat ibat vusb iusb imax type rtype cool vooc tech bt st f capk btk pwk pwc ibm usbk
-    local pin pb cells ibs online raw_vmax raw_imax chg vpack
+    local pin pb cells ibs online raw_vmax raw_imax chg vpack vp _iabs
     st=""; sd_batt_status_v && st=$_sd_rv
     chg=0; case "$st" in Charging|Full) chg=1 ;; esac
     cap=""; sd_ps_attr_v capacity && cap=$_sd_rv
     vbat=""; sd_ps_attr_v voltage_now && vbat=$_sd_rv
     ibat=""; sd_chg_current_v && ibat=$_sd_rv
-    vusb=""; sd_read1 "$SD_PS/usb/voltage_now" && vusb=$_sd_rv
-    imax=""; sd_read1 "$SD_PS/usb/current_max" && imax=$_sd_rv
-    raw_vmax=0; sd_read1 "$SD_PS/usb/voltage_max" && raw_vmax=$_sd_rv
+    vusb=""; sd_read1 "$SD_OPLUS_USB/voltage_now" && vusb=$_sd_rv || { sd_read1 "$SD_PS/usb/voltage_now" && vusb=$_sd_rv; }
+    imax=""; sd_read1 "$SD_OPLUS_USB/current_max" && imax=$_sd_rv || { sd_read1 "$SD_PS/usb/current_max" && imax=$_sd_rv; }
+    raw_vmax=0; sd_read1 "$SD_OPLUS_USB/voltage_max" && raw_vmax=$_sd_rv || { sd_read1 "$SD_PS/usb/voltage_max" && raw_vmax=$_sd_rv; }
     case "$raw_vmax" in ''|*[!0-9-]*) raw_vmax=0 ;; esac
     raw_imax=${imax:-0}; case "$raw_imax" in ''|*[!0-9-]*) raw_imax=0 ;; esac
     online=-1
-    sd_read1 "$SD_PS/usb/online" && online=$_sd_rv || { sd_read1 "$SD_PS/usb/present" && online=$_sd_rv; }
+    for vp in "$SD_OPLUS_USB/online" "$SD_OPLUS_USB/present" "$SD_PS/usb/online" "$SD_PS/usb/present"; do
+        sd_read1 "$vp" && { online=$_sd_rv; break; }
+    done
     case "$online" in ''|*[!0-9-]*) online=-1 ;; esac
     iusb=""; sd_chg_input_v "$chg" "$online" "$raw_imax" && iusb=$_sd_rv
-    type=""; sd_read1 "$SD_PS/usb/type" && type=$_sd_rv
-    rtype=""; sd_read1 "$SD_PS/usb/real_type" && rtype=$_sd_rv
+    type=""; sd_read1 "$SD_OPLUS_USB/type" && type=$_sd_rv || { sd_read1 "$SD_PS/usb/type" && type=$_sd_rv; }
+    rtype=""; sd_read1 "$SD_OPLUS_USB/real_type" && rtype=$_sd_rv || { sd_read1 "$SD_PS/usb/real_type" && rtype=$_sd_rv; }
     cool=""; sd_read1 "$SD_OPLUS_CHG/cool_down" && cool=$_sd_rv
-    vooc=""; sd_read1 "$SD_OPLUS_CHG/voocchg_ing" && vooc=$_sd_rv
+    vooc=""
+    for vp in "$SD_OPLUS_CHG/voocchg_ing" "$SD_OPLUS_USB/voocchg_ing" "$SD_PS/battery/voocchg_ing"; do
+        sd_read1 "$vp" && { vooc=$_sd_rv; break; }
+    done
+    if [ "$vooc" = 0 ] && [ -n "$ibat" ]; then
+        _iabs=$ibat; [ "$_iabs" -lt 0 ] && _iabs=$((-_iabs))
+        [ "$_iabs" -ge 8000000 ] && vooc="?"
+    fi
     tech=""; sd_read1 "$SD_OPLUS_CHG/charge_technology" && tech=$_sd_rv
     bt=""; sd_batt_temp_v && bt=$_sd_rv
     # 归一单位，未插电且 vmax 本就处于 µV 量级时不放大 vusb 悬空噪声
@@ -4340,8 +4569,12 @@ sd_desc_text() {
     case "$n" in ''|*[!0-9]*) n=0 ;; esac
     if [ "$n" -gt 0 ]; then
         t="$t · 配置 $n 项"
+    elif [ "$(sd_state_get overrides_off 0)" = 1 ]; then
+        t="$t · 配置关闭"
+    elif [ -f "$SD_BUILT" ]; then
+        t="$t · 无对应配置"
     else
-        t="$t · 配置未挂载"
+        t="$t · 配置待生成"
     fi
 
     # 状态段放在最前面：管理器模块页第一眼看到的就是跑没跑。

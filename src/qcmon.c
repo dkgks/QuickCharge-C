@@ -99,10 +99,11 @@ static char g_zone_pref[64] = "thermal_zone";
 static char g_bl[MAXPATH];
 static char g_fb[MAXPATH];
 static char g_oplus[MAXPATH];
+static char g_oplus_usb[MAXPATH];
 static char g_shellproc[MAXPATH];
 
 /* 运行时状态文件，命名与 shell 版一致 */
-static char g_scr_orig[320], g_scr_way[320], g_scr_fail[320], g_fcc_norm[320], g_fcc_node[320];
+static char g_scr_orig[320], g_scr_way[320], g_scr_fail[320], g_scr_bad[320], g_fcc_norm[320], g_fcc_node[320];
 static char g_unlock_orig[320];
 static char g_spoof_flag[320];
 static char g_sensor[320];
@@ -142,6 +143,8 @@ static int g_spoof_force = 0;
 /* 电池伪装 */
 static int g_batt_sp_on = 0;
 static int g_batt_sp_last = 0;
+static int g_charge_batt_sp = 0;
+static int g_charge_batt_hot = 0;
 
 /* 亮屏快充 */
 static int g_scr_on = 0;
@@ -726,7 +729,7 @@ static int pick_sentinel(int *zi, int *cls_out)
 
 static int batt_spoof_on(void)
 {
-    return g_c.batt_spoof >= 20 && g_c.batt_spoof <= 45;
+    return g_batt_sp_on || (g_c.batt_spoof >= 20 && g_c.batt_spoof <= 45);
 }
 
 /* 哨兵温度：电池伪装开着时必须读电量计，否则读到的就是自己写进去的假值 */
@@ -1265,9 +1268,8 @@ static void shell_emul(int celsius)
 
 /* ------------------------------------------------------------------ 电流墙 */
 
-/* 候选表：基础 8 个 + MTK 5 个 = 13。12 会静默截掉最后一个（mtk-battery），
- * 而 shell 侧是 10+5=15 —— 两边数量对不上时，日志没法互相印证。 */
-#define MAXCURR 16
+/* 候选表：基础 17 个（含 ColorOS bcc/normal_current_now）+ MTK 5 个 = 22。 */
+#define MAXCURR 32
 static char g_curr_nodes[MAXCURR][MAXPATH];
 static int g_curr_n = 0;
 static int g_curr_ex = -1;      /* 上一次数到的存在个数，-1 = 还没数过 */
@@ -1328,12 +1330,15 @@ static void curr_prepare(void)
         "battery/constant_charge_current_max",
         "battery/constant_charge_current",
         "battery/current_max",
+        "battery/bcc_current",
+        "battery/bcc_max",
+        "battery/charge_control_limit",
         "main/constant_charge_current_max",
         "bms/current_max",
         "usb/current_max",
         NULL
     };
-    for (int i = 0; base[i] && g_curr_n < MAXCURR - 7; i++)
+    for (int i = 0; base[i] && g_curr_n < MAXCURR - 12; i++)
         snprintf(g_curr_nodes[g_curr_n++], MAXPATH, "%s/%s", g_ps, base[i]);
     {
         char p[MAXPATH];
@@ -1341,12 +1346,19 @@ static void curr_prepare(void)
         snprintf(g_curr_nodes[g_curr_n++], MAXPATH, "%s", p);
         snprintf(p, sizeof p, "%s/current_max", g_oplus);
         snprintf(g_curr_nodes[g_curr_n++], MAXPATH, "%s", p);
-        /* 与 shell 的候选表同序：oplus_chg 走 class 链接与 virtual 实名两条路径，
-         * 少这两条时 C 侧永远比 shell 少 2 个候选，两份日志的 x/y 对不上。 */
+        snprintf(p, sizeof p, "%s/bcc_current", g_oplus);
+        snprintf(g_curr_nodes[g_curr_n++], MAXPATH, "%s", p);
+        snprintf(p, sizeof p, "%s/bcc_max", g_oplus);
+        snprintf(g_curr_nodes[g_curr_n++], MAXPATH, "%s", p);
+        snprintf(p, sizeof p, "%s/normal_current_now", g_oplus);
+        snprintf(g_curr_nodes[g_curr_n++], MAXPATH, "%s", p);
+        /* 与 shell 的候选表同序：oplus_chg 走 class 链接与 virtual 实名两条路径 */
         snprintf(g_curr_nodes[g_curr_n++], MAXPATH,
                  "/sys/devices/virtual/oplus_chg/battery/chg_current_max");
         snprintf(g_curr_nodes[g_curr_n++], MAXPATH,
                  "/sys/devices/virtual/oplus_chg/battery/current_max");
+        snprintf(g_curr_nodes[g_curr_n++], MAXPATH,
+                 "/sys/devices/virtual/oplus_chg/battery/bcc_current");
     }
     snprintf(g_curr_plat, sizeof g_curr_plat, "%s", g_plat);
     if (!strcmp(g_plat, "mtk")) {
@@ -1373,7 +1385,46 @@ static int curr_existing(void)
     return n;
 }
 
+static void curr_report(char *out, size_t n)
+{
+    size_t o = 0, sl = strlen(g_sys);
+    out[0] = 0;
+    for (int i = 0; i < g_curr_n && o + 64 < n; i++) {
+        if (access(g_curr_nodes[i], F_OK) != 0) continue;
+        const char *pp = g_curr_nodes[i];
+        if (sl && !strncmp(pp, g_sys, sl)) pp += sl;
+        char val[24] = "?";
+        read_line(g_curr_nodes[i], val, sizeof val);
+        val[strcspn(val, "\r\n")] = 0;
+        int w = snprintf(out + o, n - o, "%s%s=%s", o ? " " : "", pp, val[0] ? val : "?");
+        if (w < 0 || (size_t)w >= n - o) break;
+        o += (size_t)w;
+    }
+    if (!o) snprintf(out, n, "无命中");
+}
+
 /* ------------------------------------------------------------------ 亮屏快充 */
+
+static int scr_node_bad(const char *path)
+{
+    FILE *f = fopen(g_scr_bad, "r");
+    if (!f) return 0;
+    char line[MAXPATH + 16];
+    int found = 0;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (line[0] && !strcmp(line, path)) { found = 1; break; }
+    }
+    fclose(f);
+    return found;
+}
+
+static void scr_mark_bad(const char *path)
+{
+    if (scr_node_bad(path)) return;
+    FILE *f = fopen(g_scr_bad, "a");
+    if (f) { fprintf(f, "%s\n", path); fclose(f); }
+}
 
 static int scr_node(char *out, size_t n)
 {
@@ -1400,29 +1451,27 @@ static int scr_is_input(const char *p)
            strstr(p, "input_current_limit");
 }
 
-/* 优先级：电池侧 FCC → 电池侧 current_max → 欧加 chg_current_max。
- * chg_current_max 才是欧加真正的充电电流上限；漏掉它会一路落到 usb/current_max
- * （充电器能力值，常见固定 2A），把 2A 当目标反而压功率。
- * 3.0.3 及更早把 usb/current_max 当兜底，实测 OPPO Find X8 60W→37W、
- * 一加 12 停 33W，3.0.4 在 shell 侧删掉了这个候选；C 版这里必须一致。 */
+/* 优先级：电池侧 FCC → 电池侧 current_max → 欧加 chg_current_max →
+ * ColorOS bcc_current / bcc_max / normal_current_now → charge_control_limit。 */
 static int scr_fcc_node(char *out, size_t n)
 {
     curr_prepare();
     const char *pref[] = { "constant_charge_current_max", "battery/current_max",
-                           "chg_current_max", NULL };
+                           "chg_current_max", "bcc_current", "bcc_max",
+                           "normal_current_now", "charge_control_limit", NULL };
     for (int p = 0; pref[p]; p++) {
         for (int i = 0; i < g_curr_n; i++) {
             if (!strstr(g_curr_nodes[i], pref[p])) continue;
             if (scr_is_input(g_curr_nodes[i])) continue;
+            if (scr_node_bad(g_curr_nodes[i])) continue;
             if (access(g_curr_nodes[i], F_OK) == 0) { snprintf(out, n, "%s", g_curr_nodes[i]); return 0; }
         }
     }
     for (int i = 0; i < g_curr_n; i++) {
         const char *q = g_curr_nodes[i];
-        if (scr_is_input(q)) continue;
+        if (scr_is_input(q) || scr_node_bad(q)) continue;
         size_t l = strlen(q);
-        /* 长度要按整段后缀算："/current_max" 是 12 字节，"/constant_charge_current" 是 24，
-         * 之前写成 11/21，strcmp 永远不等，这条兜底其实一直没生效过。 */
+        /* 长度要按整段后缀算："/current_max" 是 12 字节，"/constant_charge_current" 是 24 */
         if ((l > 12 && !strcmp(q + l - 12, "/current_max")) ||
             (l > 24 && !strcmp(q + l - 24, "/constant_charge_current"))) {
             if (access(q, F_OK) == 0) { snprintf(out, n, "%s", q); return 0; }
@@ -1440,14 +1489,14 @@ static int scr_read_ma(const char *path, int *ma)
     return 0;
 }
 
-/* 记下息屏时的正常 FCC，作为亮屏接管的目标 */
-static void scr_learn(void)
+/* 记下息屏（或亮屏 ≥2.5A 实快充）时的正常 FCC，作为亮屏接管的目标 */
+static void scr_learn(int min_ma)
 {
     char fcc[MAXPATH];
     int v = 0;
     if (scr_fcc_node(fcc, sizeof fcc) < 0) return;
     if (scr_read_ma(fcc, &v) < 0) return;
-    if (v < 500) return;
+    if (v < min_ma) return;
     if (v > 12000) v = 12000;
 
     char nprev[MAXPATH] = "";
@@ -1546,7 +1595,6 @@ static int scr_apply(void)
 
     char fcc[MAXPATH];
     if (scr_fcc_node(fcc, sizeof fcc) < 0) return 1;
-    /* 息屏也走同一条写回逻辑：驱动在息屏边界会重算 FCC，热管理也可能顺手压下来 */
 
     int tgt = 0;
     int rc = scr_target(&tgt);
@@ -1555,8 +1603,6 @@ static int scr_apply(void)
 
     int cur = 0;
     if (scr_read_ma(fcc, &cur) < 0) return 1;
-    /* 单位看节点原始量级，别看归一后的 cur：cur 已经是 mA，拿它判永远不成立，
-     * 对 µA 节点就会写进 3000（=3mA），接管等于没接管。 */
     char raw[32] = "";
     read_line(fcc, raw, sizeof raw);
     int raw_v = atoi(raw);
@@ -1564,7 +1610,8 @@ static int scr_apply(void)
     if (raw_v > 100000) ua = 1;
     else if (raw_v >= 100) ua = 0;
     else ua = !(strstr(fcc, "/oplus_chg/") || strstr(fcc, "input_current_limit") ||
-                strstr(fcc, "/charger/current_max"));
+                strstr(fcc, "/charger/current_max") || strstr(fcc, "/bcc_current") ||
+                strstr(fcc, "/bcc_max") || strstr(fcc, "/normal_current_now"));
     g_scr_cur = cur;
     {
         const char *base = strrchr(fcc, '/');
@@ -1577,8 +1624,6 @@ static int scr_apply(void)
         unlink(g_scr_fail);
         return 0;
     }
-    /* 死区：离目标不到 25% 不写。驱动自己也在按温度和电压动态算 FCC，
-     * 贴着目标值来回覆盖，电流就在两档之间反复跳，曲线成锯齿。 */
     if (cur >= tgt * 3 / 4) {
         g_scr_on = 1;
         snprintf(g_scr_way_s, sizeof g_scr_way_s, "fcc");
@@ -1588,17 +1633,18 @@ static int scr_apply(void)
     }
 
     if (access(g_scr_orig, F_OK) != 0) {
-        /* 复用上面为判断单位读过的同一份原文，不再重读节点 */
         if (!raw[0]) snprintf(raw, sizeof raw, "%d", cur);
         scr_save_orig(fcc, raw);
     }
     char b[32];
     snprintf(b, sizeof b, "%d\n", ua ? tgt * 1000 : tgt);
-    if (write_str(fcc, b) < 0) return 1;
+    if (write_str(fcc, b) < 0) { scr_mark_bad(fcc); return 1; }
 
     int back = 0;
-    if (scr_read_ma(fcc, &back) < 0) return 1;
-    if (back < tgt * 8 / 10) return 1;
+    if (scr_read_ma(fcc, &back) < 0 || back < tgt * 8 / 10) {
+        scr_mark_bad(fcc);
+        return 1;
+    }
     g_scr_on = 1;
     snprintf(g_scr_way_s, sizeof g_scr_way_s, "fcc");
     write_str(g_scr_way, "fcc\n");
@@ -1636,19 +1682,18 @@ static void scr_tick(void)
             g_scr_fail_at = 0;
             if (!strcmp(logged, "fail")) logged[0] = 0;
         }
+        unlink(g_scr_bad);
         return;
     }
 
     if (!g_screen_on) {
-        /* 息屏只学基准，不写任何节点：驱动在息屏边界会自己把 FCC 放到协议峰值，
-         * 模块这时候回写等于替驱动踩刹车（2.9.73~3.0.4 的老 bug，实测 60W 掉 30W）。
-         * 内核参数那条一写就是「永久忽略屏幕」，息屏必须还原给驱动。 */
-        scr_learn();
+        scr_learn(500);
         char node[MAXPATH];
         if (scr_node(node, sizeof node) == 0 && scr_active()) { scr_release(); logged[0] = 0; }
         return;
     }
 
+    scr_learn(2500);
     /* 不设温度闸：亮屏就接管，直到没在充电为止 */
 
     switch (scr_apply()) {
@@ -1678,12 +1723,11 @@ static void scr_tick(void)
             /* 息屏时失败不落「本机不支持」：节点偶尔读不到，落盘后要等重启才恢复 */
             if (scr_active()) scr_release();
             if (g_screen_on) {
-                /* 状态变了记一条；一直不支持就每 30 分钟兜底一条 ——
-                 * 按轮记会把日志占满（实测 78 条），只记一次又会让后来的人
-                 * 以为这事早就过去了。 */
                 long now = (long)time(NULL);
                 if (strcmp(logged, "fail") || now - g_scr_fail_at >= 1800) {
-                    log_msg("W", "charge", "亮屏快充：本机不支持（无屏幕状态参数，FCC 也写不进去）");
+                    char cand[384] = "";
+                    curr_report(cand, sizeof cand);
+                    log_msg("W", "charge", "亮屏快充：本机不支持（无屏幕状态参数，也没有支持的 FCC 节点；候选：%s）", cand);
                     snprintf(logged, sizeof logged, "fail");
                     g_scr_fail_at = now;
                 }
@@ -1790,7 +1834,7 @@ static void cool_tick(void)
         if (shell_reads(&sr) == 0) max_t = sr.max;
     }
 
-    char tgt_s[16], max_s[16];
+    char tgt_s[16], max_s[16], br_s[16], bs_s[16];
     if (!g_c.temp_mode[0] || !strcmp(g_c.temp_mode, "off"))
         snprintf(tgt_s, sizeof tgt_s, "off");
     else
@@ -1798,11 +1842,18 @@ static void cool_tick(void)
     if (max_t > -100) snprintf(max_s, sizeof max_s, "%d", max_t);
     else snprintf(max_s, sizeof max_s, "?");
 
+    int br = batt_temp_ps();
+    if (br >= 10) snprintf(br_s, sizeof br_s, "%d", br);
+    else snprintf(br_s, sizeof br_s, "?");
+    if (g_batt_sp_on && g_batt_sp_last > 0) snprintf(bs_s, sizeof bs_s, "%d", g_batt_sp_last);
+    else snprintf(bs_s, sizeof bs_s, "off");
+
     if (cur == 0)
-        log_msg("I", "charge", "cool=0 cause=%s shell=%s/%s（当前没被降流）", cause, tgt_s, max_s);
+        log_msg("I", "charge", "cool=0 cause=%s shell=%s/%s batt=%s/%s（当前没被降流）",
+                cause, tgt_s, max_s, br_s, bs_s);
     else
-        log_msg("I", "charge", "cool=%d cause=%s shell=%s/%s（亮屏降流档位，只记录不写入）",
-                cur, cause, tgt_s, max_s);
+        log_msg("I", "charge", "cool=%d cause=%s shell=%s/%s batt=%s/%s（亮屏降流档位，只记录不写入）",
+                cur, cause, tgt_s, max_s, br_s, bs_s);
 
     if (strcmp(cause, g_cool_cause_logged) != 0) {
         if (!strcmp(cause, "spoof_failed")) {
@@ -1810,6 +1861,9 @@ static void cool_tick(void)
                     tgt_s, max_s, why[0] ? why : "-");
         } else if (!strcmp(cause, "low_power")) {
             log_msg("W", "charge", "cool_down=1 = ColorOS 的「仅 10W 充电」开关被打开，与温度无关；关掉它才会恢复");
+        } else if (!strcmp(cause, "thermal")) {
+            log_msg("I", "charge", "壳温已压住但仍被降流（多为电芯 NTC 或系统阶段策略：batt=%s℃ spoof=%s）",
+                    br_s, bs_s);
         }
     }
 
@@ -2149,6 +2203,15 @@ static long chg_input(int charging, long online, long raw_imax)
     char p[MAXPATH + 64];
     long best = 0;
     int norm_ok = (online != 0) && (charging || raw_imax < 100000);
+    if (g_oplus_usb[0]) {
+        long v;
+        snprintf(p, sizeof p, "%s/current_now", g_oplus_usb);
+        if (path_num(p, &v) == 0 && v != 0) {
+            long a = v < 0 ? -v : v;
+            if (norm_ok) a = uv_norm(a);
+            if (a > best) best = a;
+        }
+    }
     for (int i = 0; ps_cand[i]; i++) {
         long v;
         snprintf(p, sizeof p, "%s/%s", g_ps, ps_cand[i]);
@@ -2184,25 +2247,44 @@ static void chg_line(char *out, size_t n, char *sig, size_t sn)
     ps_num("capacity", &cap);
     ps_num("voltage_now", &vbat);
     ibat = chg_current();
-    snprintf(p, sizeof p, "%s/usb/voltage_now", g_ps);
-    path_num(p, &vusb);
-    snprintf(p, sizeof p, "%s/usb/current_max", g_ps);
-    path_num(p, &imax);
-    snprintf(p, sizeof p, "%s/usb/voltage_max", g_ps);
-    path_num(p, &vmax);
-    snprintf(p, sizeof p, "%s/usb/type", g_ps);
-    if (read_line(p, type, sizeof type) < 0) type[0] = 0;
+    if (!g_oplus_usb[0] || (snprintf(p, sizeof p, "%s/voltage_now", g_oplus_usb), path_num(p, &vusb) < 0)) {
+        snprintf(p, sizeof p, "%s/usb/voltage_now", g_ps);
+        path_num(p, &vusb);
+    }
+    if (!g_oplus_usb[0] || (snprintf(p, sizeof p, "%s/current_max", g_oplus_usb), path_num(p, &imax) < 0)) {
+        snprintf(p, sizeof p, "%s/usb/current_max", g_ps);
+        path_num(p, &imax);
+    }
+    if (!g_oplus_usb[0] || (snprintf(p, sizeof p, "%s/voltage_max", g_oplus_usb), path_num(p, &vmax) < 0)) {
+        snprintf(p, sizeof p, "%s/usb/voltage_max", g_ps);
+        path_num(p, &vmax);
+    }
+    if (!g_oplus_usb[0] || (snprintf(p, sizeof p, "%s/type", g_oplus_usb), read_line(p, type, sizeof type) < 0)) {
+        snprintf(p, sizeof p, "%s/usb/type", g_ps);
+        if (read_line(p, type, sizeof type) < 0) type[0] = 0;
+    }
     for (char *q = type; *q; q++) if (*q == '\n' || *q == '\r') *q = 0;
-    snprintf(p, sizeof p, "%s/usb/real_type", g_ps);
-    if (read_line(p, rtype, sizeof rtype) < 0) rtype[0] = 0;
+    if (!g_oplus_usb[0] || (snprintf(p, sizeof p, "%s/real_type", g_oplus_usb), read_line(p, rtype, sizeof rtype) < 0)) {
+        snprintf(p, sizeof p, "%s/usb/real_type", g_ps);
+        if (read_line(p, rtype, sizeof rtype) < 0) rtype[0] = 0;
+    }
     for (char *q = rtype; *q; q++) if (*q == '\n' || *q == '\r') *q = 0;
-    snprintf(p, sizeof p, "%s/usb/online", g_ps);
-    if (path_num(p, &online) < 0) {
-        snprintf(p, sizeof p, "%s/usb/present", g_ps);
-        path_num(p, &online);
+    if (!g_oplus_usb[0] || (snprintf(p, sizeof p, "%s/online", g_oplus_usb), path_num(p, &online) < 0)) {
+        if (!g_oplus_usb[0] || (snprintf(p, sizeof p, "%s/present", g_oplus_usb), path_num(p, &online) < 0)) {
+            snprintf(p, sizeof p, "%s/usb/online", g_ps);
+            if (path_num(p, &online) < 0) {
+                snprintf(p, sizeof p, "%s/usb/present", g_ps);
+                path_num(p, &online);
+            }
+        }
     }
     oplus_num("cool_down", &cool);
-    oplus_num("voocchg_ing", &vooc);
+    if (oplus_num("voocchg_ing", &vooc) < 0) {
+        if (!g_oplus_usb[0] || (snprintf(p, sizeof p, "%s/voocchg_ing", g_oplus_usb), path_num(p, &vooc) < 0)) {
+            snprintf(p, sizeof p, "%s/battery/voocchg_ing", g_ps);
+            path_num(p, &vooc);
+        }
+    }
     oplus_num("charge_technology", &tech);
 
     /* 有的机型 voltage_now / current_max 报 mV/mA，不归一会让 vbat 显示成
@@ -2221,7 +2303,7 @@ static void chg_line(char *out, size_t n, char *sig, size_t sn)
     fmt_uv(vusb, 2, a, sizeof a);
     fmt_uv(imax, 2, b2, sizeof b2);
     fmt_uv(vbat, 3, b3, sizeof b3);
-    char tb[16], ib[24], ibs[24], pins[16] = "?", pbs[16] = "?";
+    char tb[16], ib[24], ibs[24], pins[16] = "?", pbs[16] = "?", vs[16];
     if (bt >= 0) snprintf(tb, sizeof tb, "%d℃", bt);
     else snprintf(tb, sizeof tb, "?");
     if (ibat != -1) snprintf(ib, sizeof ib, "%ldmA", ibat / 1000);
@@ -2233,11 +2315,15 @@ static void chg_line(char *out, size_t n, char *sig, size_t sn)
         long iabs = ibat < 0 ? -ibat : ibat;
         snprintf(pbs, sizeof pbs, "%.1f", (double)iabs * (double)vpack / 1e12);
     }
+    if (vooc == 0 && ibat != -1 && (ibat < 0 ? -ibat : ibat) >= 8000000L)
+        snprintf(vs, sizeof vs, "?");
+    else
+        snprintf(vs, sizeof vs, "%ld", vooc);
     snprintf(out, n,
-             "vusb=%sV iusb=%sA imax=%sA vbat=%sV ibat=%s pin=%sW pb=%sW %ld%% %s cool=%ld vooc=%ld tech=%ld type=%s rtype=%s scr=%d cells=%d status=%s",
+             "vusb=%sV iusb=%sA imax=%sA vbat=%sV ibat=%s pin=%sW pb=%sW %ld%% %s cool=%ld vooc=%s tech=%ld type=%s rtype=%s scr=%d cells=%d status=%s",
              a, ibs, b2, b3, ib, pins, pbs,
              cap, tb,
-             cool, vooc, tech, type[0] ? type : "?", rtype[0] ? rtype : "?", g_screen_on, cells, st);
+             cool, vs, tech, type[0] ? type : "?", rtype[0] ? rtype : "?", g_screen_on, cells, st);
     if (sig && sn) {
         if (chg) {
             long pwk = 0;
@@ -2247,9 +2333,9 @@ static void chg_line(char *out, size_t n, char *sig, size_t sn)
                 pwk = ibm * vpack / 1000000000L;
             }
             snprintf(sig, sn,
-                     "st=%s pw=%ldW cap=%ld bt=%d usb=%ld imax=%s type=%s cool=%ld vooc=%ld tech=%ld scr=%d",
+                     "st=%s pw=%ldW cap=%ld bt=%d usb=%ld imax=%s type=%s cool=%ld vooc=%s tech=%ld scr=%d",
                      st, pwk, cap < 0 ? 0 : cap / 5 * 5, bt < 0 ? 0 : bt / 2 * 2,
-                     vusb > 0 ? (vusb + 500000) / 1000000 : -1, b2, type[0] ? type : "?", cool, vooc, tech,
+                     vusb > 0 ? (vusb + 500000) / 1000000 : -1, b2, type[0] ? type : "?", cool, vs, tech,
                      g_screen_on);
         } else {
             snprintf(sig, sn,
@@ -2402,22 +2488,66 @@ static void batt_sp_off(void)
     spoof_clear_scope(SC_BATT);
     g_batt_sp_on = 0;
     g_batt_sp_last = 0;
+    g_charge_batt_sp = 0;
+}
+
+static void charge_batt_spoof(void)
+{
+    if (strcmp(g_c.temp_mode, "charge") || g_c.batt_spoof > 0) return;
+
+    int real = batt_temp_ps();
+    if (real < 10) return;
+
+    if (g_charge_batt_hot) {
+        if (real <= 39) {
+            g_charge_batt_hot = 0;
+        } else {
+            if (g_charge_batt_sp) { batt_sp_off(); g_charge_batt_sp = 0; }
+            return;
+        }
+    }
+
+    if (real >= 42) {
+        g_charge_batt_hot = 1;
+        if (g_charge_batt_sp) { batt_sp_off(); g_charge_batt_sp = 0; }
+        return;
+    }
+
+    int tgt = g_c.shell_temp;
+    if (tgt < 20) tgt = 20;
+    if (tgt > 33) tgt = 33;
+    if (tgt > 34) tgt = 34;
+
+    if (real <= tgt) {
+        if (g_charge_batt_sp && real < tgt) { batt_sp_off(); g_charge_batt_sp = 0; }
+        return;
+    }
+
+    if (tgt == g_batt_sp_last && g_batt_sp_on) { g_charge_batt_sp = 1; return; }
+    if (spoof_apply(SC_BATT, tgt, 1) == 0) {
+        g_batt_sp_last = tgt;
+        g_batt_sp_on = 1;
+        g_charge_batt_sp = 1;
+    }
 }
 
 static void batt_sp_guard(void)
 {
     int want = g_c.batt_spoof;
     if (want <= 0) {
+        if (!strcmp(g_c.temp_mode, "charge") && g_charge_batt_sp) return;
         if (g_batt_sp_on) batt_sp_off();
+        g_charge_batt_sp = 0;
         return;
     }
-    if (want < 20 || want > 45) { batt_sp_off(); return; }
-    if (!strcmp(g_c.temp_mode, "off")) { batt_sp_off(); return; }
+    if (want < 20 || want > 45) { batt_sp_off(); g_charge_batt_sp = 0; return; }
+    if (!strcmp(g_c.temp_mode, "off")) { batt_sp_off(); g_charge_batt_sp = 0; return; }
     if (!strcmp(g_c.temp_mode, "charge")) {
         char st[32];
         batt_status(st, sizeof st);
         if (strcmp(st, "Charging") && strcmp(st, "Full")) {
             if (g_batt_sp_on) batt_sp_off();
+            g_charge_batt_sp = 0;
             return;
         }
     }
@@ -2511,11 +2641,13 @@ static void charge_tick(void)
     batt_status(st, sizeof st);
     if (strcmp(st, "Charging") && strcmp(st, "Full")) {
         shell_emul(0);
+        if (g_charge_batt_sp) batt_sp_off();
         g_tl_real[0] = g_tl_out[0] = g_tl_lim[0] = g_tl_zone[0] = 0;
         return;
     }
     /* 不设电量阈值：插着电就一直伪装，充到 100% 也不再交还 */
     shell_emul(shell_target());
+    charge_batt_spoof();
 }
 
 /* ------------------------------------------------------------------ 高刷 */
@@ -2927,6 +3059,11 @@ static void paths_init(void)
     }
     rp("/sys/class/graphics/fb0/blank", g_fb, sizeof g_fb);
     rp("/sys/class/oplus_chg/battery", g_oplus, sizeof g_oplus);
+    {
+        const char *ou = getenv("SD_OPLUS_USB");
+        if (ou && *ou) snprintf(g_oplus_usb, sizeof g_oplus_usb, "%s", ou);
+        else rp("/sys/class/oplus_chg/usb", g_oplus_usb, sizeof g_oplus_usb);
+    }
     rp("/proc/shell-temp", g_shellproc, sizeof g_shellproc);
 
     const char *bl = getenv("SD_BL");
@@ -2946,6 +3083,7 @@ static void paths_init(void)
     snprintf(g_scr_orig, sizeof g_scr_orig, "%s/scr.orig", g_run);
     snprintf(g_scr_way, sizeof g_scr_way, "%s/scr.way", g_run);
     snprintf(g_scr_fail, sizeof g_scr_fail, "%s/scr.fail", g_run);
+    snprintf(g_scr_bad, sizeof g_scr_bad, "%s/scr.bad", g_run);
     snprintf(g_fcc_norm, sizeof g_fcc_norm, "%s/fcc.norm", g_run);
     snprintf(g_fcc_node, sizeof g_fcc_node, "%s/fcc.node", g_run);
     snprintf(g_unlock_orig, sizeof g_unlock_orig, "%s/unlock.orig", g_run);
@@ -3119,6 +3257,7 @@ static int loop_once(int *mode_changed)
                 apply_core_nc(g_tick_n % 40 == 0);
             } else {
                 shell_emul(0);
+                if (g_charge_batt_sp) batt_sp_off();
                 g_tl_out[0] = 0;
                 g_tl_lim[0] = 0;
                 if (g_spoof_ok[SC_CORE] || g_spoof_ok[SC_NONCORE]) {
@@ -3271,18 +3410,31 @@ static void log_env(void)
                 emul_n, has_proc ? "yes" : "no", g_shell_fmt, g_sh_n);
     }
 
-    snprintf(p, sizeof p, "%s/usb/type", g_ps);
-    if (read_line(p, type, sizeof type) < 0) type[0] = 0;
+    if (!g_oplus_usb[0] || (snprintf(p, sizeof p, "%s/type", g_oplus_usb), read_line(p, type, sizeof type) < 0)) {
+        snprintf(p, sizeof p, "%s/usb/type", g_ps);
+        if (read_line(p, type, sizeof type) < 0) type[0] = 0;
+    }
     type[strcspn(type, "\r\n")] = 0;
-    snprintf(p, sizeof p, "%s/usb/real_type", g_ps);
-    if (read_line(p, rt, sizeof rt) < 0) rt[0] = 0;
+    if (!g_oplus_usb[0] || (snprintf(p, sizeof p, "%s/real_type", g_oplus_usb), read_line(p, rt, sizeof rt) < 0)) {
+        snprintf(p, sizeof p, "%s/usb/real_type", g_ps);
+        if (read_line(p, rt, sizeof rt) < 0) rt[0] = 0;
+    }
     rt[strcspn(rt, "\r\n")] = 0;
-    oplus_num("voocchg_ing", &vooc);
+    if (oplus_num("voocchg_ing", &vooc) < 0) {
+        if (!g_oplus_usb[0] || (snprintf(p, sizeof p, "%s/voocchg_ing", g_oplus_usb), path_num(p, &vooc) < 0)) {
+            snprintf(p, sizeof p, "%s/battery/voocchg_ing", g_ps);
+            path_num(p, &vooc);
+        }
+    }
     oplus_num("charge_technology", &tech);
-    snprintf(p, sizeof p, "%s/usb/voltage_max", g_ps);
-    path_num(p, &vmax);
-    snprintf(p, sizeof p, "%s/usb/current_max", g_ps);
-    path_num(p, &cmax);
+    if (!g_oplus_usb[0] || (snprintf(p, sizeof p, "%s/voltage_max", g_oplus_usb), path_num(p, &vmax) < 0)) {
+        snprintf(p, sizeof p, "%s/usb/voltage_max", g_ps);
+        path_num(p, &vmax);
+    }
+    if (!g_oplus_usb[0] || (snprintf(p, sizeof p, "%s/current_max", g_oplus_usb), path_num(p, &cmax) < 0)) {
+        snprintf(p, sizeof p, "%s/usb/current_max", g_ps);
+        path_num(p, &cmax);
+    }
     vmax = uv_norm(vmax);
     cmax = uv_norm(cmax);
     log_msg("I", "env", "usb type=%s real_type=%s vooc=%ld tech=%ld vmax=%ld cmax=%ld",

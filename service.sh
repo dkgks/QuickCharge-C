@@ -349,8 +349,18 @@ printf '%s\n' "$MODDIR" 2>/dev/null >"$SD_DATA/moddir"
 if [ "$_pfs_state" = safe ]; then
     sd_info boot "安全模式：覆盖层维持上次状态，不重建、不补挂"
 elif [ "$(sd_state_get overrides_off 0)" != 1 ]; then
-    if [ "$_pfs_state" = stuck ] || [ "$_pfs_state" = missing ]; then
-        sd_info boot "post-fs-data 未完成（$_pfs_state），走重建 + 补挂兜底"
+    _pfs_rebuild=0
+    [ "$_pfs_state" = stuck ] || [ "$_pfs_state" = missing ] && _pfs_rebuild=1
+    if [ "$_pfs_rebuild" = 0 ] && [ -s "$SD_MOUNTS" ]; then
+        _ovn=$(find "$SD_OVERRIDES" -type f 2>/dev/null | wc -l | tr -d ' ')
+        case "$_ovn" in ''|*[!0-9]*) _ovn=0 ;; esac
+        if [ "$_ovn" -eq 0 ]; then
+            _pfs_rebuild=1
+            _pfs_state=wiped
+        fi
+    fi
+    if [ "$_pfs_rebuild" = 1 ]; then
+        sd_info boot "post-fs-data 产物需兜底（$_pfs_state），走重建 + 补挂"
         sd_umount_overrides
         _t0=$(date +%s)
         sd_build_overrides
@@ -361,10 +371,10 @@ elif [ "$(sd_state_get overrides_off 0)" != 1 ]; then
         qc_overrides_state_fill
         case "$_qc_mnt_state" in
             no)
-                sd_info boot "覆盖层未生效，补充挂载"
+                sd_info boot "覆盖层未生效（no，${_qc_mnt_why:-}），补充挂载"
                 sd_mount_overrides ;;
             partial)
-                sd_info boot "覆盖层部分生效（partial ${_qc_mnt_hit}/${_qc_mnt_all}），补充挂载"
+                sd_info boot "覆盖层部分生效（partial ${_qc_mnt_hit}/${_qc_mnt_all}，${_qc_mnt_why:-}），补充挂载"
                 sd_mount_overrides ;;
         esac
     fi
@@ -385,6 +395,10 @@ if sd_daemon_pid >/dev/null; then
 else
     if sd_daemon_launch; then
         sd_info boot "守护已拉起 pid=$(sd_daemon_pid 2>/dev/null)"
+        sleep 8
+        if ! sd_daemon_pid >/dev/null; then
+            sd_warn boot "守护拉起 8s 后已不在运行，可能异常退出（请查看日志）"
+        fi
     else
         sd_warn boot "守护拉起失败，请查看日志"
     fi

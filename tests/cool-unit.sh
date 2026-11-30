@@ -309,6 +309,35 @@ grep -q 'cut2=0' "$BASE/hc.out" && ok "hot_cutoff 41<=42 滞回解除" || bad "h
 chk "dyn 兼容不清空 state.conf" "$(run_qc 'sd_state_get temp_mode')" "dyn"
 chk "dyn 下 sd_pwr_cause 不误判 spoof_off" "$(run_qc 'sd_pwr_cause 0; printf "%s" "$_sd_pwr_cause"')" "ok"
 
+echo "[12] charge 模式自动电池温区伪装与 ColorOS bcc_current 回退"
+setup
+sed -i 's/temp_mode=static/temp_mode=charge/' "$BASE/data/state.conf"
+mkz thermal_zone0 battery 35000 0
+setb temp 36000
+run_qc '
+    export SD_SPOOF_DIR="$SD_DATA/spoof"
+    mount() { [ "$1" = "-o" ] && cp -f "$3" "$4" || cp -f "$2" "$3"; }
+    umount() { return 0; }
+    sd_charge_batt_spoof
+    printf "sp1=%s real1=%s tgt1=%s\n" "${_sd_batt_sp_on:-0}" "${_sd_batt_sp_real:-}" "$(tr -d " \r\n" <"'"$ROOT"'/zones/thermal_zone0/temp")"
+' >"$BASE/cb.out"
+grep -q 'sp1=1 real1=36 tgt1=30000' "$BASE/cb.out" && ok "charge 模式真实 36℃ 自动伪装电池温区 30℃" || bad "charge 自动伪装错: $(cat "$BASE/cb.out")"
+setb temp 43000
+run_qc '
+    export SD_SPOOF_DIR="$SD_DATA/spoof"
+    mount() { return 0; }
+    umount() { return 0; }
+    _sd_batt_sp_on=1; _sd_charge_batt_sp=1
+    sd_charge_batt_spoof
+    printf "sp2=%s hot=%s\n" "${_sd_batt_sp_on:-0}" "${_sd_charge_batt_hot:-0}"
+' >"$BASE/cb2.out"
+grep -q 'sp2=0 hot=1' "$BASE/cb2.out" && ok "电池 >=42℃ 自动撤销伪装保护安全" || bad "42℃ 安全撤回错: $(cat "$BASE/cb2.out")"
+
+printf '4000\n' >"$ROOT/oplus/battery/bcc_current"
+chk "bcc_current 识别为 FCC 候选" \
+    "$(run_qc '_sd_curr_nodes=""; sd_scr_fcc_node && printf "%s" "${_sd_sf##*/}"')" \
+    "bcc_current"
+
 # ---------------------------------------------------------------- 熔断残留
 _stale=""
 for _f in sd_sentinel_guard sd_guard_read_v sd_batt_guard_v sd_batt_best_v \

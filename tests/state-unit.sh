@@ -106,6 +106,12 @@ chk "boot_seen" "$(run_sh 'sd_boot_seen && echo 1 || echo 0')" 1
 setup; start_daemon; hb 1
 case "$(why)" in *"心跳"*|*"刚启动"*) ok "ok 态原因可读" ;; *) bad "ok 态原因：$(why)" ;; esac
 
+# 10) boot_id 变化时，即使 uptime 相近也判为新开机 → reboot
+setup
+SD_BOOT_ID="boot-aaa" run_sh 'sd_boot_mark'
+chk "同 boot_id 时 boot_seen=1" "$(SD_BOOT_ID=boot-aaa run_sh 'sd_boot_seen && echo 1 || echo 0')" 1
+chk "跨开机 boot_id 变化时判 reboot" "$(SD_BOOT_ID=boot-bbb state)" reboot
+
 stop_daemon
 rm -rf "$BASE" "$MU"
 printf '\n通过 %s，失败 %s\n' "$PASS" "$FAIL"

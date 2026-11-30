@@ -7,13 +7,15 @@
 
 _QC_DATA="${SD_DATA:-/data/adb/quickcharge}"
 qc_phase() {
-    local _up=""
+    local _up="" _boot=""
     read -r _up _ 2>/dev/null </proc/uptime || _up=""
     _up=${_up%% *}; _up=${_up%%.*}
     case "$_up" in ''|*[!0-9]*) _up=0 ;; esac
+    read -r _boot 2>/dev/null </proc/sys/kernel/random/boot_id || _boot=""
+    _boot=${_boot%% *}
     mkdir -p "$_QC_DATA" 2>/dev/null
-    printf 'up=%s at=%s pid=%s step=%s moddir=%s cwd=%s argv0=%s\n' \
-        "$_up" "$(date +%s 2>/dev/null)" "$$" "$1" "${MODDIR:-?}" \
+    printf 'up=%s boot=%s at=%s pid=%s step=%s moddir=%s cwd=%s argv0=%s\n' \
+        "$_up" "$_boot" "$(date +%s 2>/dev/null)" "$$" "$1" "${MODDIR:-?}" \
         "$(pwd 2>/dev/null)" "$0" >"$_QC_DATA/phase.pfs" 2>/dev/null
     return 0
 }
