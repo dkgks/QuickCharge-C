@@ -85,6 +85,7 @@ sd_daemon() {
     _sd_reload=0
 
     mkdir -p "$SD_RUN" 2>/dev/null
+    printf '%s\n' "$$" >"$SD_RUN/launch.pid" 2>/dev/null
 
     # C 守护包：把热路径整个交给 qcmon，不再走下面的 shell 循环。
     # 只认 module.prop 的 channel=c：3.1.2/3.1.3 的 shell 包误带了二进制，
@@ -104,6 +105,7 @@ sd_daemon() {
             rm -rf "$lock" 2>/dev/null
             # 指纹先落地再 exec：下一轮 boot 段靠它判断跑的是不是这份代码
             sd_code_ver >"$SD_RUN/daemon.ver" 2>/dev/null
+            rm -f "$SD_RUN/launch.pid" 2>/dev/null
             exec "$MODDIR/bin/qcmon"
         fi
         sd_warn daemon "bin/qcmon 无法执行，回退 shell 守护"
@@ -137,6 +139,7 @@ sd_daemon() {
     sd_code_ver >"$SD_RUN/daemon.ver" 2>/dev/null
     printf '%s\n' "$$" >"$lock/pid"
     printf '%s\n' "$$" >"$SD_RUN/daemon.pid"
+    rm -f "$SD_RUN/launch.pid" 2>/dev/null
     sd_hb_write
 
     sd_state_load
@@ -144,7 +147,7 @@ sd_daemon() {
     sd_session daemon "守护启动"
     sd_info daemon "守护启动 pid=$$"
 
-    trap 'sd_info daemon "收到 TERM，退出"; sd_spoof_clear; sd_shell_emul 0; sd_scr_release; sd_unlock_restore; rm -rf "$SD_RUN/daemon.lock"; rm -f "$SD_RUN/daemon.pid" "$SD_RUN/daemon.ver"; exit 0' TERM INT
+    trap 'sd_info daemon "收到 TERM，退出"; sd_spoof_clear; sd_shell_emul 0; sd_scr_release; sd_unlock_restore; rm -rf "$SD_RUN/daemon.lock"; rm -f "$SD_RUN/daemon.pid" "$SD_RUN/daemon.ver" "$SD_RUN/launch.pid"; exit 0' TERM INT
 
     trap 'sd_info daemon "收到重载信号，立即刷新参数"; [ -n "${_sd_sp:-}" ] && kill "$_sd_sp" 2>/dev/null; _sd_reload=1' USR1
 
@@ -185,6 +188,10 @@ sd_daemon() {
 
         # 电流节点在启动早期可能还没就绪，数量变了补一条（见 sd_curr_watch）
         if [ $((cnt % 4)) -eq 1 ]; then sd_curr_watch; fi
+
+        # 覆盖层兜底：开机未挂上或 NoMount 规则晚到时按 60s/180s/600s 退避补挂，
+        # 尊重 safe-mode 与 overrides_off；NoMount 长期无响应则写 mw.hold 暂停重试
+        if [ "$cnt" -eq 1 ] || [ $((cnt % 8)) -eq 4 ]; then sd_mount_watch; fi
 
         # 屏幕判定只影响日志与轮询间隔，不再影响是否解除降流。
         # 但判错了会影响读数，所以每轮守护启动记一次，排查时一眼能看出。
@@ -307,7 +314,7 @@ sd_daemon() {
     sd_shell_emul 0
     sd_scr_release
     sd_unlock_restore
-    rm -rf "$SD_RUN/daemon.lock" "$SD_RUN/daemon.pid" "$SD_RUN/daemon.ver"
+    rm -rf "$SD_RUN/daemon.lock" "$SD_RUN/daemon.pid" "$SD_RUN/daemon.ver" "$SD_RUN/launch.pid"
     sd_info daemon "守护已停止"
 }
 
@@ -351,16 +358,14 @@ if [ "$_pfs_state" = safe ]; then
 elif [ "$(sd_state_get overrides_off 0)" != 1 ]; then
     _pfs_rebuild=0
     [ "$_pfs_state" = stuck ] || [ "$_pfs_state" = missing ] && _pfs_rebuild=1
-    if [ "$_pfs_rebuild" = 0 ] && [ -s "$SD_MOUNTS" ]; then
-        _ovn=$(find "$SD_OVERRIDES" -type f 2>/dev/null | wc -l | tr -d ' ')
-        case "$_ovn" in ''|*[!0-9]*) _ovn=0 ;; esac
-        if [ "$_ovn" -eq 0 ]; then
-            _pfs_rebuild=1
-            _pfs_state=wiped
-        fi
+    _ovn=$(sd_ovr_file_count)
+    if [ "$_pfs_rebuild" = 0 ] && [ "$_ovn" -eq 0 ]; then
+        _pfs_rebuild=1
+        _pfs_state=wiped
     fi
     if [ "$_pfs_rebuild" = 1 ]; then
-        sd_info boot "post-fs-data 产物需兜底（$_pfs_state），走重建 + 补挂"
+        [ "$_pfs_state" = wiped ] && sd_warn boot "覆盖层产物为 0（mode=$(sd_mount_mode)），走重建 + 补挂兜底" || \
+            sd_info boot "post-fs-data 产物需兜底（$_pfs_state），走重建 + 补挂"
         sd_umount_overrides
         _t0=$(date +%s)
         sd_build_overrides

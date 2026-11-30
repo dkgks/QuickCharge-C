@@ -3190,6 +3190,37 @@ static int hot_cutoff_check(void)
     return 1;
 }
 
+/* 覆盖层兜底（仅真机非 sysroot 测试模式）：复用 lib/qc.sh 的 sd_mount_watch（含 NoMount 健康检查与 mw.hold 熔断） */
+static void mount_watch_hook(void)
+{
+    if (g_sys[0] || !g_moddir[0]) return;
+    char hold[MAXPATH + 16], lib[MAXPATH + 16];
+    snprintf(hold, sizeof hold, "%s/mw.hold", g_run);
+    if (access(hold, F_OK) == 0) return;
+    snprintf(lib, sizeof lib, "%s/lib/qc.sh", g_moddir);
+    if (access(lib, F_OK) != 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int fd = open("/dev/null", O_RDWR);
+        if (fd >= 0) {
+            dup2(fd, 0);
+            dup2(fd, 1);
+            dup2(fd, 2);
+            if (fd > 2) close(fd);
+        }
+        execl("/system/bin/sh", "sh", "-c",
+              "SD_DATA=\"$1\" SD_MODDIR=\"$2\" MODDIR=\"$2\" . \"$2/lib/qc.sh\"; sd_state_load; sd_mount_watch",
+              "qc-mw", g_data, g_moddir, (char *)NULL);
+        execl("/bin/sh", "sh", "-c",
+              "SD_DATA=\"$1\" SD_MODDIR=\"$2\" MODDIR=\"$2\" . \"$2/lib/qc.sh\"; sd_state_load; sd_mount_watch",
+              "qc-mw", g_data, g_moddir, (char *)NULL);
+        _exit(127);
+    } else if (pid > 0) {
+        int st = 0;
+        waitpid(pid, &st, 0);
+    }
+}
+
 /* 一轮热路径。返回本轮该睡多久。 */
 static int loop_once(int *mode_changed)
 {
@@ -3224,6 +3255,8 @@ static int loop_once(int *mode_changed)
             log_msg("I", "env", "charge nodes=%d/%d（存在/候选，重新探测）", ex, g_curr_n);
         g_curr_ex = ex;
     }
+
+    if (g_tick_n == 1 || g_tick_n % 8 == 4) mount_watch_hook();
 
     char st[32];
     batt_status(st, sizeof st);

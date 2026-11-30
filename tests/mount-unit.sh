@@ -80,6 +80,62 @@ printf '/dev/block /vendor/etc/a.xml ext4 ro 0 0\n/dev/block /vendor/etc/b.xml e
 printf 'overrides_off=1\n' >"$BASE/data/state.conf"
 chk "overrides_off=1 返回 no" "$(state)" "no"
 
+echo "[7] 空目录残骸判空：sd_ovr_file_count 为 0"
+setup
+rm -rf "$MOD/files"
+mkdir -p "$MOD/files/vendor/etc"
+chk "空子目录不算有效产物" "$(SD_DATA=$BASE/data MODDIR=$MOD sh -c '. "$MODDIR/lib/qc.sh"; sd_ovr_file_count' 2>/dev/null)" "0"
+
+echo "[8] NoMount 残局细分与 sd_nm_adopt 复原 nm.list"
+setup
+mkdir -p "$BASE/adb/modules/meta-nomount" "$MOD/system/vendor/etc"
+: >"$BASE/data/nm.list"
+printf 'x\n' >"$MOD/system/vendor/etc/a.xml"
+why_str=$(SD_DATA=$BASE/data MODDIR=$MOD SD_ADB=$BASE/adb sh -c '. "$MODDIR/lib/qc.sh"; qc_overrides_state_fill; printf "%s" "$_qc_mnt_why"' 2>/dev/null)
+echo "$why_str" | grep -q '清单丢了' && ok "细分残局：镜像在但 nm.list 为空" || bad "残局原因错：$why_str"
+SD_DATA=$BASE/data MODDIR=$MOD SD_ADB=$BASE/adb sh -c '. "$MODDIR/lib/qc.sh"; sd_nm_adopt' 2>/dev/null
+chk "sd_nm_adopt 复原 nm.list" "$(cat "$BASE/data/nm.list" | tr -d ' \r\n')" "vendor/etc/a.xml"
+
+echo "[9] NoMount 健康检查与锁保护（ver 失败不发 del）"
+setup
+mkdir -p "$BASE/adb/modules/meta-nomount" "$BASE/target" "$MOD/system/${BASE#/}/target"
+printf 'real\n' >"$BASE/target/t.xml"
+printf 'patched\n' >"$MOD/system/${BASE#/}/target/t.xml"
+printf '%s/target/t.xml\n' "${BASE#/}" >"$BASE/data/nm.list"
+cat >"$BASE/adb/modules/meta-nomount/nm" <<EOS
+#!/bin/sh
+printf '%s\n' "\$*" >>"$BASE/nm.calls"
+[ "\$1" = ver ] && exit "\${NM_VER_RC:-0}"
+exit 0
+EOS
+chmod +x "$BASE/adb/modules/meta-nomount/nm"
+NM_VER_RC=0 SD_DATA=$BASE/data MODDIR=$MOD SD_ADB=$BASE/adb sh -c '. "$MODDIR/lib/qc.sh"; sd_nm_reload' 2>/dev/null
+chk "nm ver 正常时执行 del 与 add" "$(grep -cE '^(del|add) ' "$BASE/nm.calls" 2>/dev/null)" "2"
+: >"$BASE/nm.calls"
+rc_bad=0
+NM_VER_RC=1 SD_DATA=$BASE/data MODDIR=$MOD SD_ADB=$BASE/adb sh -c '. "$MODDIR/lib/qc.sh"; sd_nm_reload' 2>/dev/null || rc_bad=$?
+chk "nm ver 失败时拒绝注入" "$rc_bad" "1"
+chk "nm ver 失败时不发 del" "$(grep -c '^del ' "$BASE/nm.calls" 2>/dev/null)" "0"
+
+echo "[10] sd_mount_watch 尊重 safe-mode、退避与 mw.hold 熔断"
+setup
+printf 'up=10 step=safe-mode\n' >"$BASE/data/phase.pfs"
+: >"$BASE/data/built.id"
+SD_DATA=$BASE/data MODDIR=$MOD SD_ADB=$BASE/adb SD_PROC_MOUNTS=$BASE/proc.mounts SD_MOUNTINFO=$BASE/proc.mountinfo SD_MW_UP=200 \
+    sh -c '. "$MODDIR/lib/qc.sh"; sd_state_load; sd_mount_watch' 2>/dev/null
+[ ! -f "$BASE/data/run/mw.state" ] && ok "safe-mode 不触发自动补挂" || bad "safe-mode 竟写入 mw.state"
+
+rm -f "$BASE/data/phase.pfs"
+mkdir -p "$BASE/adb/modules/meta-nomount"
+cat >"$BASE/adb/modules/meta-nomount/nm" <<'EOS'
+#!/bin/sh
+exit 1
+EOS
+chmod +x "$BASE/adb/modules/meta-nomount/nm"
+SD_DATA=$BASE/data MODDIR=$MOD SD_ADB=$BASE/adb SD_PROC_MOUNTS=$BASE/proc.mounts SD_MOUNTINFO=$BASE/proc.mountinfo SD_MW_UP=200 SD_NM_BOOT_GRACE=180 \
+    sh -c '. "$MODDIR/lib/qc.sh"; sd_state_load; sd_mount_watch' 2>/dev/null
+[ -f "$BASE/data/run/mw.hold" ] && ok "超过 boot grace 后 NoMount 无响应写入 mw.hold 熔断" || bad "未写入 mw.hold"
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

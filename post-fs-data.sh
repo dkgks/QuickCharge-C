@@ -95,9 +95,10 @@ if [ "$(sd_state_get overrides_off 0)" = 1 ]; then
 fi
 
 need=0
-if [ ! -d "$SD_OVERRIDES" ] || [ -z "$(ls -A "$SD_OVERRIDES" 2>/dev/null)" ]; then
+_ovfc=$(sd_ovr_file_count)
+if [ "$_ovfc" -eq 0 ]; then
     need=1
-    sd_info boot "覆盖层为空，现场生成"
+    sd_info boot "覆盖层为空(0 个文件)，现场生成"
 else
     cur=$(sd_fingerprint)
     old=$(cat "$SD_BUILT" 2>/dev/null)
@@ -105,6 +106,8 @@ else
     if [ -n "$cur" ] && [ "$cur" != "$old" ]; then
         need=1
         sd_info boot "系统版本变化(${old:-未知} → $cur)，重建覆盖层"
+    else
+        sd_info boot "覆盖层 $_ovfc 个文件，指纹一致，沿用"
     fi
 fi
 

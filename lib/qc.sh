@@ -326,15 +326,14 @@ sd_dump_env() {
 
     # 覆盖层状态：产物数 / mountinfo 挂载条数 / 注入方式 / 存活三态
     local _ovn _ovm _ovnm _ovalive _mi="${SD_MOUNTINFO:-/proc/self/mountinfo}"
-    _ovn=$(find "$SD_OVERRIDES" -type f 2>/dev/null | wc -l | tr -d ' ')
-    case "$_ovn" in ''|*[!0-9]*) _ovn=0 ;; esac
+    _ovn=$(sd_ovr_file_count)
     _ovm=$(awk -v b="$SD_OVERRIDES/" '
         { i = 0
           for (k = 1; k <= NF; k++) if ($k == "-") { i = k; break }
           if (i > 0 && index($4, b) == 1) n++ }
         END { print n + 0 }' "$_mi" 2>/dev/null)
     case "$_ovm" in ''|*[!0-9]*) _ovm=0 ;; esac
-    if sd_nm_active || sd_mm_active; then _ovnm=nomount; else _ovnm=bind; fi
+    _ovnm=$(sd_mount_mode)
     qc_overrides_state_fill
     _ovalive=$_qc_mnt_state
     [ "$_ovn" -eq 0 ] && [ "$_ovnm" = bind ] && _ovalive="-"
@@ -344,7 +343,7 @@ sd_dump_env() {
         qc_phase_fresh "$SD_DATA/phase.pfs" && _pfs=fresh || _pfs=stale
         _pstep=$(sed -n 's/^.*step=\([A-Za-z-]*\).*/\1/p' "$SD_DATA/phase.pfs" 2>/dev/null | head -1)
         _pb=$(qc_boot_id)
-        _sd_emit I env "phase=$_pfs（step=${_pstep:-?} boot=${_pb:-?}）"
+        _sd_emit I env "phase=$_pfs（step=${_pstep:-?} boot=${_pb:-?} 产物=$_ovn）"
     fi
 
     # 下面三行是「一次定位」的关键：协议、屏幕、FCC 三处判定的原始输入。
@@ -845,6 +844,15 @@ sd_daemon_ver_chk() {
     return 0
 }
 
+sd_launch_alive() {
+    local p
+    read -r p 2>/dev/null <"$SD_RUN/launch.pid"
+    case "$p" in ''|*[!0-9]*) return 1 ;; esac
+    sd_pid_alive "$p" || return 1
+    [ -r "/proc/$p/cmdline" ] && grep -q "service\.sh" "/proc/$p/cmdline" 2>/dev/null && return 0
+    return 1
+}
+
 sd_daemon_launch() {
     local i=0 round=0 h="" m="${MODDIR:-${SD_MODDIR:-}}"
     [ -n "$m" ] && [ -f "$m/service.sh" ] || return 1
@@ -854,17 +862,22 @@ sd_daemon_launch() {
     mkdir -p "$SD_RUN" 2>/dev/null
     sd_stale_clean && sd_info daemon "清理残留锁(旧 pid=${_sd_stale_pid:-?})，重新拉起"
     while [ "$round" -lt 2 ]; do
+        rm -f "$SD_RUN/launch.pid" 2>/dev/null
         if command -v setsid >/dev/null 2>&1; then
             setsid sh "$m/service.sh" --daemon </dev/null >/dev/null 2>&1 &
         else
             nohup sh "$m/service.sh" --daemon </dev/null >/dev/null 2>&1 &
         fi
         i=0
-        while [ "$i" -lt 60 ]; do
+        while [ "$i" -lt 120 ]; do
             sd_daemon_pid >/dev/null && return 0
-            sleep 0.15
+            sleep 0.25
             i=$((i + 1))
         done
+        if sd_launch_alive; then
+            sd_info daemon "守护进程已在启动中(pid=$(cat "$SD_RUN/launch.pid" 2>/dev/null))，不再重复拉起"
+            return 0
+        fi
         round=$((round + 1))
     done
     if [ -d "$SD_RUN/daemon.lock" ]; then
@@ -884,7 +897,7 @@ sd_daemon_stop() {
         done
         sd_pid_alive "$pid" && kill -KILL "$pid" 2>/dev/null
     fi
-    rm -rf "$SD_RUN/daemon.lock" "$SD_RUN/daemon.pid" "$SD_RUN/daemon.ver" "$SD_RUN/hb" "$SD_RUN/sensor"
+    rm -rf "$SD_RUN/daemon.lock" "$SD_RUN/daemon.pid" "$SD_RUN/daemon.ver" "$SD_RUN/hb" "$SD_RUN/sensor" "$SD_RUN/launch.pid"
 }
 
 sd_telemetry_write() {
@@ -2498,8 +2511,15 @@ sd_override_selftest() {
     return 0
 }
 
+sd_ovr_file_count() {
+    local n
+    n=$(find "$SD_OVERRIDES" -type f 2>/dev/null | wc -l | tr -d ' ')
+    case "$n" in ''|*[!0-9]*) n=0 ;; esac
+    printf '%s' "$n"
+}
+
 sd_build_overrides() {
-    local fp base f rel lf ok skip fail same
+    local fp base f rel lf ok skip fail same _fc
     fp=$(sd_fingerprint)
 
     # 用户用 `action.sh overrides off` 关掉配置改写时，一个文件也不生成。
@@ -2514,10 +2534,13 @@ sd_build_overrides() {
         ""|/|/files) sd_err override "覆盖层路径异常($SD_OVERRIDES)，中止"; return 1 ;;
     esac
 
-    if [ -f "$SD_BUILT" ] && [ "$(cat "$SD_BUILT" 2>/dev/null)" = "$fp" ] \
-        && [ -n "$(ls -A "$SD_OVERRIDES" 2>/dev/null)" ]; then
-        sd_info override "配置已是最新($fp)，跳过"
-        return 0
+    _fc=$(sd_ovr_file_count)
+    if [ -f "$SD_BUILT" ] && [ "$(cat "$SD_BUILT" 2>/dev/null)" = "$fp" ]; then
+        if [ "$_fc" -gt 0 ]; then
+            sd_info override "配置已是最新($fp)，沿用 $_fc 个文件"
+            return 0
+        fi
+        sd_warn override "指纹一致但覆盖层是空的（只有目录残骸），重建"
     fi
 
     sd_info override "开始生成，指纹=$fp"
@@ -2557,7 +2580,12 @@ sd_build_overrides() {
 
     printf '%s' "$fp" 2>/dev/null >"$SD_BUILT"
     sd_info override "扫描: $(for _d in $SD_CFG_DIRS; do [ -d "$_d" ] && printf '%s ' "${_d#/}"; done)"
-    sd_info override "生成完成，文件数=$(find "$SD_OVERRIDES" -type f 2>/dev/null | wc -l | tr -d ' ')"
+    _fc=$(sd_ovr_file_count)
+    if [ "$_fc" -eq 0 ]; then
+        sd_warn override "生成结果为空：本机没有可改写的配置，或本轮源文件不可读"
+    else
+        sd_info override "生成完成，文件数=$_fc"
+    fi
 }
 
 SD_NM_ROOT="$MODDIR/system"
@@ -2617,20 +2645,32 @@ sd_nm_bin() {
         "$adb/modules/nomount/bin/arm64-v8a/nomount" \
         "$adb/modules/nomount/bin/arm64/nomount" \
         "$adb/modules/meta-nomount/nm" \
-        "$adb/modules/nomount/nm"
+        "$adb/modules/nomount/nm" \
+        "$adb/modules/meta-nomount"/nm* "$adb/modules/nomount"/nm* \
+        "$adb/modules/meta-nomount"/bin/*/nm* "$adb/modules/nomount"/bin/*/nm* \
+        "$adb/modules/meta-nomount"/bin/*/nomount "$adb/modules/nomount"/bin/*/nomount \
+        "$(command -v nm 2>/dev/null)" "$(command -v nomount 2>/dev/null)"
     do
-        [ -x "$b" ] && { _sd_rv=$b; return 0; }
-    done
-    for m in meta-nomount nomount; do
-        for b in "$adb/modules/$m"/nm* "$adb/modules/$m"/bin/*/nm* "$adb/modules/$m"/bin/*/nomount; do
-            [ -x "$b" ] && { _sd_rv=$b; return 0; }
-        done
-    done
-    for b in nm nomount; do
-        b=$(command -v "$b" 2>/dev/null)
-        [ -n "$b" ] && [ -x "$b" ] && { _sd_rv=$b; return 0; }
+        [ -n "$b" ] && [ -x "$b" ] || continue
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 5 "$b" ver >/dev/null 2>&1 && { _sd_rv=$b; return 0; }
+        else
+            "$b" ver >/dev/null 2>&1 && { _sd_rv=$b; return 0; }
+        fi
     done
     return 1
+}
+
+sd_nm_health() {
+    local b
+    sd_nm_bin || { _sd_nm_why="找不到 nm 命令（NoMount 未安装或路径不同）"; return 1; }
+    b=$_sd_rv
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 5 "$b" ver >/dev/null 2>&1 || { _sd_nm_why="NoMount 无响应（nm ver 超时）"; return 1; }
+    else
+        "$b" ver >/dev/null 2>&1 || { _sd_nm_why="NoMount 无响应（nm ver 失败）"; return 1; }
+    fi
+    return 0
 }
 
 sd_nm_meta_rescan() {
@@ -2689,8 +2729,6 @@ sd_nm_mirror() {
 
     if [ ! -s "$cur" ]; then
         # 一个覆盖文件都没产出：把上一轮的镜像目录和 nm.list 一起清掉。
-        # 留着的话 NoMount 下次开机会照旧清单去挂已经不存在的源，留下
-        # "目录项还在、stat 拿不到 inode"的断链挂载点，比不挂更糟。
         if [ -n "$(ls -A "$SD_NM_ROOT" 2>/dev/null)" ] || [ -s "$SD_NM_LIST" ]; then
             rm -rf "$SD_NM_ROOT" 2>/dev/null
             rm -f "$SD_NM_LIST" 2>/dev/null
@@ -2719,65 +2757,112 @@ sd_nm_mirror() {
 }
 
 sd_nm_reload() {
-    local b rel ok=0
-    sd_nm_bin || return 1
+    local lock="$SD_RUN/nm.lock" lt=0 rc
+    _sd_nm_ok=0; _sd_nm_bad=0; _sd_nm_why=""
+
+    # 先问一句再动手。NoMount 不应答时连 del 都不发 —— 规则活在内核里，
+    # 删掉却加不回来，比不注入更糟。
+    sd_nm_health || return 1
+    [ -s "$SD_NM_LIST" ] || { _sd_nm_why="nm.list 为空"; return 1; }
+
+    mkdir -p "$SD_RUN" 2>/dev/null
+    if ! mkdir "$lock" 2>/dev/null; then
+        [ -f "$lock/at" ] && read -r lt 2>/dev/null <"$lock/at"
+        case "$lt" in ''|*[!0-9]*) lt=0 ;; esac
+        if [ $(( $(qc_up) - lt )) -lt 60 ]; then
+            _sd_nm_why="另一处正在注入，本轮跳过"; return 1
+        fi
+        rm -rf "$lock" 2>/dev/null
+        mkdir "$lock" 2>/dev/null || { _sd_nm_why="另一处正在注入，本轮跳过"; return 1; }
+    fi
+    printf '%s\n' "$(qc_up)" >"$lock/at" 2>/dev/null
+
+    _sd_nm_reload_locked
+    rc=$?
+    rm -rf "$lock" 2>/dev/null
+    return $rc
+}
+
+_sd_nm_reload_locked() {
+    local b rel ok=0 bad=0 firstbad="" tmo=""
     b=$_sd_rv
-    case "${b##*/}" in
-        nm|nm-*)
-            if [ -s "$SD_NM_META" ]; then
-                while IFS= read -r rel; do
-                    case "$rel" in ''|*..*) continue ;; esac
-                    "$b" del "/$rel" >/dev/null 2>&1
-                done <"$SD_NM_META"
-            fi
-            if [ -s "$SD_NM_LIST" ]; then
-                : >"$SD_NM_META.tmp" 2>/dev/null
-                while IFS= read -r rel; do
-                    case "$rel" in ''|*..*) continue ;; esac
-                    [ -f "$SD_NM_ROOT/$rel" ] && [ -e "/$rel" ] || continue
-                    if "$b" add "$SD_NM_ROOT/$rel" "/$rel" >/dev/null 2>&1; then
-                        printf '%s\n' "$rel" >>"$SD_NM_META.tmp"
-                        ok=1
-                    fi
-                done <"$SD_NM_LIST"
-                mv -f "$SD_NM_META.tmp" "$SD_NM_META" 2>/dev/null
-            else
-                : >"$SD_NM_META" 2>/dev/null
-                ok=1
-            fi
-            [ "$ok" = 1 ] && return 0
-            ;;
-    esac
-    if command -v timeout >/dev/null 2>&1; then
-        timeout 30 "$b" reload >/dev/null 2>&1 && { cp -f "$SD_NM_LIST" "$SD_NM_META" 2>/dev/null; return 0; }
+    command -v timeout >/dev/null 2>&1 && tmo="timeout 10"
+    if [ -s "$SD_NM_META" ]; then
+        while IFS= read -r rel; do
+            case "$rel" in ''|*..*) continue ;; esac
+            $tmo "$b" del "/$rel" >/dev/null 2>&1
+        done <"$SD_NM_META"
+    fi
+    : >"$SD_NM_META.tmp" 2>/dev/null
+    while IFS= read -r rel; do
+        case "$rel" in ''|*..*) continue ;; esac
+        [ -f "$SD_NM_ROOT/$rel" ] || { bad=$((bad + 1)); [ -n "$firstbad" ] || firstbad="/$rel"; continue; }
+        [ -e "/$rel" ] || continue
+        $tmo "$b" del "/$rel" >/dev/null 2>&1
+        if $tmo "$b" add "$SD_NM_ROOT/$rel" "/$rel" >/dev/null 2>&1; then
+            printf '%s\n' "$rel" >>"$SD_NM_META.tmp"
+            ok=$((ok + 1))
+        else
+            bad=$((bad + 1))
+            [ -n "$firstbad" ] || firstbad="/$rel"
+        fi
+    done <"$SD_NM_LIST"
+    mv -f "$SD_NM_META.tmp" "$SD_NM_META" 2>/dev/null
+    _sd_nm_ok=$ok; _sd_nm_bad=$bad
+    [ "$ok" -gt 0 ] && [ "$bad" -eq 0 ] && return 0
+    if [ "$bad" -gt 0 ]; then
+        _sd_nm_why="nm add 成功 $ok 失败 $bad（首个失败 ${firstbad:-?}）"
     else
-        "$b" reload >/dev/null 2>&1 && { cp -f "$SD_NM_LIST" "$SD_NM_META" 2>/dev/null; return 0; }
+        _sd_nm_why="nm.list 无有效目标（目标路径在系统上都不存在）"
     fi
     return 1
 }
 
 sd_nm_purge() {
-    local rel b=""
-    sd_nm_bin && b=$_sd_rv
-    if [ -n "$b" ] && [ -s "$SD_NM_META" ]; then
-        case "${b##*/}" in
-            nm|nm-*)
-                while IFS= read -r rel; do
-                    case "$rel" in ''|*..*) continue ;; esac
-                    "$b" del "/$rel" >/dev/null 2>&1
-                done <"$SD_NM_META" ;;
-        esac
-    fi
+    local rel b="" tmo=""
+    sd_nm_health && b=$_sd_rv
+    command -v timeout >/dev/null 2>&1 && tmo="timeout 10"
     if [ -s "$SD_NM_LIST" ]; then
         while IFS= read -r rel; do
             case "$rel" in ''|*..*) continue ;; esac
+            [ -n "$b" ] && $tmo "$b" del "/$rel" >/dev/null 2>&1
             rm -f "$SD_NM_ROOT/$rel" 2>/dev/null
         done <"$SD_NM_LIST"
     fi
     : >"$SD_NM_LIST" 2>/dev/null
     : >"$SD_NM_META" 2>/dev/null
     find "$SD_NM_ROOT" -type d -empty -delete 2>/dev/null
-    sd_nm_active && sd_nm_reload && sd_info mount "已从 NoMount 撤下覆盖层"
+    sd_info mount "已从 NoMount 撤下覆盖层"
+    return 0
+}
+
+sd_nm_adopt() {
+    local f rel n=0
+    [ -d "$SD_NM_ROOT" ] || return 1
+    [ -s "$SD_NM_LIST" ] && return 1
+    mkdir -p "$SD_RUN" 2>/dev/null
+    f="$SD_RUN/nm.cur"
+    ( cd "$SD_NM_ROOT" 2>/dev/null || exit 1
+      find . -type f 2>/dev/null | while IFS= read -r rel; do
+          rel="${rel#./}"
+          case "$rel" in ''|*..*) continue ;; esac
+          printf '%s\n' "$rel"
+      done ) >"$f" 2>/dev/null
+    [ -s "$f" ] || return 1
+    cp -f "$f" "$SD_NM_LIST" 2>/dev/null || return 1
+    n=$(wc -l <"$f" 2>/dev/null | tr -d ' ')
+    _sd_nm_ok=$n
+    sd_warn mount "nm.list 丢失，已按镜像目录复原 ${n:-0} 条"
+    return 0
+}
+
+sd_ovr_rebuild_guard() {
+    local now last=0
+    now=${SD_MW_UP:-$(qc_up)}
+    [ -f "$SD_RUN/ovr.try" ] && read -r last 2>/dev/null <"$SD_RUN/ovr.try"
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    [ $((now - last)) -lt 20 ] && return 1
+    printf '%s\n' "$now" >"$SD_RUN/ovr.try" 2>/dev/null
     return 0
 }
 
@@ -2803,14 +2888,29 @@ sd_mount_overrides() {
     fi
     [ -d "$SD_OVERRIDES" ] || return 1
 
-    # rc=2 既可能是镜像真写失败，也可能只是没有覆盖文件可镜像。后者在源配置
-    # 缺失的机器上每轮都会遇到，不该报"写入失败"。先数一遍产物用来区分。
-    total=$(find "$SD_OVERRIDES" -type f 2>/dev/null | wc -l | tr -d ' ')
-    case "$total" in ''|*[!0-9]*) total=0 ;; esac
+    total=$(sd_ovr_file_count)
     if [ "$total" -eq 0 ]; then
-        sd_umount_overrides
-        sd_info mount "本次无有效覆盖产物，跳过挂载"
-        return 0
+        : >"$SD_MOUNTS" 2>/dev/null
+        if [ -f "$SD_BUILT" ] || [ -s "$SD_NM_LIST" ] || [ -d "$SD_NM_ROOT" ]; then
+            if sd_ovr_rebuild_guard; then
+                sd_warn mount "覆盖层产物为 0（$SD_OVERRIDES 为空），重建覆盖层"
+                sd_build_overrides
+                total=$(sd_ovr_file_count)
+            fi
+        fi
+        if [ "$total" -eq 0 ]; then
+            if sd_nm_adopt; then
+                if sd_nm_reload >/dev/null 2>&1; then
+                    sd_info mount "覆盖层为空，沿用 NoMount 现有镜像 ${_sd_nm_ok:-0} 个文件"
+                else
+                    sd_warn mount "沿用 NoMount 镜像失败（${_sd_nm_why:-未知}）"
+                fi
+                return 0
+            fi
+            sd_warn mount "没有可覆盖的配置（源文件缺失或本机无对应配置），温度伪装不受影响"
+            return 0
+        fi
+        sd_info mount "覆盖层已重建，产物 $total 个"
     fi
 
     if sd_nm_active; then
@@ -2818,8 +2918,12 @@ sd_mount_overrides() {
         case $? in
             1)
                 : >"$SD_MOUNTS" 2>/dev/null
-                if sd_nm_needs_inject && sd_nm_reload; then
-                    sd_info mount "已交给 NoMount 重新注入，$(wc -l <"$SD_NM_LIST" 2>/dev/null | tr -d ' ') 个文件，无挂载"
+                if sd_nm_needs_inject; then
+                    if sd_nm_reload; then
+                        sd_info mount "NoMount 规则缺失，已补注入 ${_sd_nm_ok:-0} 个文件，无挂载"
+                    else
+                        sd_warn mount "NoMount 规则缺失且注入失败（${_sd_nm_why:-未知}）：面板能开就点一次「热加载」，面板卡住就重启手机"
+                    fi
                 else
                     sd_info mount "已交给 NoMount（内容原地更新，无挂载）"
                 fi
@@ -2827,9 +2931,9 @@ sd_mount_overrides() {
             0)
                 : >"$SD_MOUNTS" 2>/dev/null
                 if sd_nm_reload; then
-                    sd_info mount "已交给 NoMount 注入，$(wc -l <"$SD_NM_LIST" 2>/dev/null | tr -d ' ') 个文件，无挂载"
+                    sd_info mount "已交给 NoMount 注入，${_sd_nm_ok:-0} 个文件，无挂载"
                 else
-                    sd_warn mount "NoMount 无 reload 接口，新文件下次开机生效（当前无挂载）"
+                    sd_warn mount "NoMount 注入失败（${_sd_nm_why:-未知}）：面板能开就点一次「热加载」，面板卡住就重启手机"
                 fi
                 return 0 ;;
             *)
@@ -2909,7 +3013,15 @@ qc_overrides_state_fill() {
             _qc_mnt_state=yes
             return 0
         fi
-        _qc_mnt_why="元模块已激活，但 nm.list 为空或 $SD_NM_ROOT 不存在"
+        _qc_mnt_all=$(find "$SD_NM_ROOT" -type f 2>/dev/null | wc -l | tr -d ' ')
+        case "$_qc_mnt_all" in ''|*[!0-9]*) _qc_mnt_all=0 ;; esac
+        if [ ! -d "$SD_NM_ROOT" ]; then
+            _qc_mnt_why="NoMount 已启用，但镜像目录 $SD_NM_ROOT 不存在（覆盖层没生成）"
+        elif [ "$_qc_mnt_all" -eq 0 ]; then
+            _qc_mnt_why="NoMount 已启用，镜像目录为空且 nm.list 为空（覆盖层没生成）"
+        else
+            _qc_mnt_why="NoMount 已启用，镜像有 $_qc_mnt_all 个文件但 nm.list 为空（清单丢了）"
+        fi
         return 1
     fi
     [ -s "$SD_MOUNTS" ] || { _qc_mnt_why="mounts.list 为空"; return 1; }
@@ -2950,6 +3062,57 @@ qc_overrides_state() {
 sd_mounts_alive() {
     qc_overrides_state_fill >/dev/null
     [ "$_qc_mnt_state" != no ]
+}
+
+sd_mount_watch() {
+    local st n=0 last=0 step gap now
+    [ "$(sd_state_get overrides_off 0)" = 1 ] && return 0
+    step=$(sed -n 's/^.*step=\([A-Za-z-]*\).*$/\1/p' "$SD_DATA/phase.pfs" 2>/dev/null | head -1)
+    [ "$step" = safe-mode ] && return 0
+    [ -f "$SD_RUN/mw.hold" ] && return 0
+    qc_overrides_state_fill >/dev/null
+    st=$_qc_mnt_state
+    [ "$st" = yes ] && { rm -f "$SD_RUN/mw.state" "$SD_RUN/mw.hold" 2>/dev/null; return 0; }
+    [ -f "$SD_BUILT" ] || [ -s "$SD_NM_LIST" ] || [ -d "$SD_NM_ROOT" ] || \
+        [ -s "$SD_MOUNTS" ] || return 0
+    [ -f "$SD_RUN/mw.state" ] && read -r last n 2>/dev/null <"$SD_RUN/mw.state"
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    case "$n" in ''|*[!0-9]*) n=0 ;; esac
+
+    now=${SD_MW_UP:-$(qc_up)}
+    case "$n" in
+        0) gap=60 ;;
+        1) gap=180 ;;
+        2) gap=600 ;;
+        *) return 0 ;;
+    esac
+    [ $(( now - last )) -ge "$gap" ] || return 0
+
+    if sd_nm_active && ! sd_nm_health; then
+        if [ "$now" -lt "${SD_NM_BOOT_GRACE:-180}" ]; then
+            sd_info mount "NoMount 尚未就绪（${_sd_nm_why:-nm ver 超时}），稍后重试"
+            return 0
+        fi
+        mkdir -p "$SD_RUN" 2>/dev/null
+        : >"$SD_RUN/mw.hold" 2>/dev/null
+        sd_warn mount "NoMount 无响应（${_sd_nm_why:-nm ver 超时}），已暂停自动补挂（本次开机不再重试）"
+        return 0
+    fi
+
+    n=$((n + 1))
+    mkdir -p "$SD_RUN" 2>/dev/null
+    printf '%s %s\n' "$now" "$n" >"$SD_RUN/mw.state" 2>/dev/null
+    sd_mount_overrides
+    qc_overrides_state_fill >/dev/null
+    st=$_qc_mnt_state
+    if [ "$st" = yes ]; then
+        rm -f "$SD_RUN/mw.state" "$SD_RUN/mw.hold" 2>/dev/null
+        sd_info mount "覆盖层已自动补挂（第 $n 次尝试）"
+        sd_sync_desc
+    else
+        sd_warn mount "覆盖层仍未生效（${_qc_mnt_why:-未知}），第 $n 次尝试"
+    fi
+    return 0
 }
 
 # 扫 /proc/self/mountinfo，把挂载源（root 字段）落在本模块目录下的挂载点全卸掉。
