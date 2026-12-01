@@ -110,7 +110,7 @@ static char g_shellproc[MAXPATH];
 /* 运行时状态文件，命名与 shell 版一致 */
 static char g_scr_orig[320], g_scr_way[320], g_scr_fail[320], g_scr_bad[320], g_fcc_norm[320], g_fcc_node[320];
 static char g_unlock_orig[320];
-static char g_uf_lease[320], g_uf_hold[320], g_uf_cool[320], g_uf_state[320];
+static char g_uf_lease[320], g_uf_hold[320], g_uf_cool[320], g_uf_soft[320], g_uf_state[320];
 static char g_spoof_flag[320];
 static char g_sensor[320];
 static char g_hb[320];
@@ -2376,6 +2376,8 @@ static int g_uf_on = 0;
 static char g_uf_proto[16] = "";
 static int g_uf_ma = 0;
 static int g_uf_ua = 0;
+static int g_uf_miss = 0;
+static int g_uf_clamp = 0;
 static char g_uf_why[128] = "";
 
 static long uf_now_s(void)
@@ -2386,6 +2388,85 @@ static long uf_now_s(void)
 #endif
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) return (long)ts.tv_sec;
     return (long)time(NULL);
+}
+
+/* 节点定位：先试常见名，再按协议+电流关键词模糊扫描 votable 目录（排除 disable/vol/vbus/exit/temp） */
+static int uf_locate(const char *proto, char *out, size_t n)
+{
+    const char *up = NULL;
+    if (!strcmp(proto, "ufcs")) up = "UFCS";
+    else if (!strcmp(proto, "pps")) up = "PPS";
+    else return -1;
+
+    char d[MAXPATH + 300], fv[MAXPATH + 320];
+    const char *suf[] = { "_CURR", "", "_curr", NULL };
+    for (int i = 0; suf[i]; i++) {
+        snprintf(d, sizeof d, "%s/%s%s", g_votable, up, suf[i]);
+        snprintf(fv, sizeof fv, "%s/force_val", d);
+        if (access(fv, F_OK) == 0) {
+            snprintf(out, n, "%s", d);
+            return 0;
+        }
+    }
+
+    DIR *dp = opendir(g_votable);
+    if (!dp) return -1;
+    struct dirent *de;
+    while ((de = readdir(dp))) {
+        if (de->d_name[0] == '.') continue;
+        if (!strcasestr(de->d_name, proto)) continue;
+        if (strcasestr(de->d_name, "disable") || strcasestr(de->d_name, "vol") ||
+            strcasestr(de->d_name, "vbus") || strcasestr(de->d_name, "exit") ||
+            strcasestr(de->d_name, "temp"))
+            continue;
+        if (!strcasestr(de->d_name, "curr") && !strcasestr(de->d_name, "ibat") &&
+            !strcasestr(de->d_name, "icl") && !strcasestr(de->d_name, "fcc"))
+            continue;
+        snprintf(d, sizeof d, "%s/%s", g_votable, de->d_name);
+        snprintf(fv, sizeof fv, "%s/force_val", d);
+        if (access(fv, F_OK) == 0) {
+            snprintf(out, n, "%s", d);
+            closedir(dp);
+            return 0;
+        }
+    }
+    closedir(dp);
+    return -1;
+}
+
+static int uf_read_pinned(const char *dir, int *ma, int *is_ua, int pinned)
+{
+    char fv[MAXPATH + 320];
+    snprintf(fv, sizeof fv, "%s/force_val", dir);
+    int v = -1;
+    if (read_int(fv, &v) < 0 || v < 0) return -1;
+    if (v > 20000) {
+        *is_ua = 1;
+        *ma = v / 1000;
+    } else if (pinned && *is_ua) {
+        *ma = v / 1000;
+    } else {
+        *is_ua = 0;
+        *ma = v;
+    }
+    return 0;
+}
+
+static int uf_put(const char *dir, int ma, int is_ua)
+{
+    char fv[MAXPATH + 320], b[32];
+    snprintf(fv, sizeof fv, "%s/force_val", dir);
+    long wv = is_ua ? (long)ma * 1000L : (long)ma;
+    snprintf(b, sizeof b, "%ld\n", wv);
+    return write_str(fv, b);
+}
+
+static int uf_active_bit(const char *dir)
+{
+    char fa[MAXPATH + 320];
+    snprintf(fa, sizeof fa, "%s/force_active", dir);
+    int v = -1;
+    return (read_int(fa, &v) == 0 && v == 1) ? 1 : 0;
 }
 
 /* MMS 在线位扫描：item_id=0 且 data=1 才算在线 */
@@ -2476,75 +2557,41 @@ static int uf_proto(char *out, size_t n)
             return -1;
         }
     }
+    snprintf(p, sizeof p, "%s/battery/voocchg_ing", g_ps);
+    if (path_num(p, &vooc) == 0 && vooc == 1) {
+        snprintf(g_uf_why, sizeof g_uf_why, "voocchg_ing=1");
+        return -1;
+    }
     if (strcasestr(all, "pps"))  { snprintf(out, n, "pps");  return 0; }
     if (strcasestr(all, "ufcs")) { snprintf(out, n, "ufcs"); return 0; }
+
+    /* 安全 votable 兜底：仅在排除 VOOC 与显式类型串后用于区分 UFCS/PPS 与 PD，
+     * 绝不把 force_active=0 的残留 force_val 当在线协议，也不拿自身租约做自证。 */
+    {
+        static const char *vp[] = { "ufcs", "pps", NULL };
+        int leased = (access(g_uf_lease, F_OK) == 0);
+        for (int i = 0; vp[i]; i++) {
+            char vd[MAXPATH + 300], vv[MAXPATH + 320], vf[MAXPATH + 320];
+            if (uf_locate(vp[i], vd, sizeof vd) < 0) continue;
+            snprintf(vv, sizeof vv, "%s/val", vd);
+            int vval = -1;
+            if (read_int(vv, &vval) == 0 && vval > 0) {
+                snprintf(out, n, "%s", vp[i]);
+                return 0;
+            }
+            if (!leased && uf_active_bit(vd)) {
+                snprintf(vf, sizeof vf, "%s/force_val", vd);
+                int fv = -1;
+                if (read_int(vf, &fv) == 0 && fv > 0) {
+                    snprintf(out, n, "%s", vp[i]);
+                    return 0;
+                }
+            }
+        }
+    }
+
     snprintf(g_uf_why, sizeof g_uf_why, "%s", all[0] ? all : "unknown");
     return -1;
-}
-
-/* 节点定位：先试常见名，再按关键字模糊扫描 votable 目录 */
-static int uf_locate(const char *proto, char *out, size_t n)
-{
-    const char *up = NULL;
-    if (!strcmp(proto, "ufcs")) up = "UFCS";
-    else if (!strcmp(proto, "pps")) up = "PPS";
-    else return -1;
-
-    char d[MAXPATH + 300], fv[MAXPATH + 320];
-    const char *suf[] = { "_CURR", "", "_curr", NULL };
-    for (int i = 0; suf[i]; i++) {
-        snprintf(d, sizeof d, "%s/%s%s", g_votable, up, suf[i]);
-        snprintf(fv, sizeof fv, "%s/force_val", d);
-        if (access(fv, F_OK) == 0) {
-            snprintf(out, n, "%s", d);
-            return 0;
-        }
-    }
-
-    DIR *dp = opendir(g_votable);
-    if (!dp) return -1;
-    struct dirent *de;
-    while ((de = readdir(dp))) {
-        if (de->d_name[0] == '.') continue;
-        if (!strcasestr(de->d_name, proto)) continue;
-        snprintf(d, sizeof d, "%s/%s", g_votable, de->d_name);
-        snprintf(fv, sizeof fv, "%s/force_val", d);
-        if (access(fv, F_OK) == 0) {
-            snprintf(out, n, "%s", d);
-            closedir(dp);
-            return 0;
-        }
-    }
-    closedir(dp);
-    return -1;
-}
-
-static int uf_read(const char *dir, int *ma, int *is_ua)
-{
-    char fv[MAXPATH + 48];
-    snprintf(fv, sizeof fv, "%s/force_val", dir);
-    int v = -1;
-    if (read_int(fv, &v) < 0 || v < 0) return -1;
-    if (v > 20000) { *is_ua = 1; *ma = v / 1000; }
-    else           { *is_ua = 0; *ma = v; }
-    return 0;
-}
-
-static int uf_put(const char *dir, int ma, int is_ua)
-{
-    char fv[MAXPATH + 48], b[32];
-    snprintf(fv, sizeof fv, "%s/force_val", dir);
-    long wv = is_ua ? (long)ma * 1000L : (long)ma;
-    snprintf(b, sizeof b, "%ld\n", wv);
-    return write_str(fv, b);
-}
-
-static int uf_active_bit(const char *dir)
-{
-    char fa[MAXPATH + 48];
-    snprintf(fa, sizeof fa, "%s/force_active", dir);
-    int v = -1;
-    return (read_int(fa, &v) == 0 && v == 1) ? 1 : 0;
 }
 
 static int uf_batt_mv(int *mv)
@@ -2556,7 +2603,7 @@ static int uf_batt_mv(int *mv)
         snprintf(p, sizeof p, "%s/%s", g_ps, rels[i]);
         if (path_num(p, &v) < 0 || v <= 0) continue;
         v = uv_norm(v) / 1000;
-        if (v >= 6000 && v <= 10000) v /= 2;
+        if (v >= 5200 && v <= 10000) v /= 2;
         if (v >= 2500 && v <= 5000) { *mv = (int)v; return 0; }
     }
     return -1;
@@ -2587,43 +2634,79 @@ static int uf_cool_ok(void)
 {
     if (access(g_uf_cool, F_OK) != 0) return 1;
     char b[32] = "";
-    if (read_line(g_uf_cool, b, sizeof b) < 0 || !b[0]) return 1;
-    for (int i = 0; b[i]; i++) if (b[i] < '0' || b[i] > '9') return 1;
+    if (read_line(g_uf_cool, b, sizeof b) < 0 || !b[0]) { unlink(g_uf_cool); return 1; }
+    for (int i = 0; b[i]; i++) if (b[i] < '0' || b[i] > '9') { unlink(g_uf_cool); return 1; }
     long t = atol(b), now = uf_now_s();
-    return (now - t >= 300) ? 1 : 0;
+    if (now < t || now - t >= 300) {
+        unlink(g_uf_cool);
+        return 1;
+    }
+    return 0;
 }
 
-static int uf_lease_read(char *proto, size_t pn, int *orig)
+static void uf_soft(void)
 {
-    char line[128] = "", p[32] = "", o[32] = "";
+    char b[32];
+    snprintf(b, sizeof b, "%ld\n", uf_now_s());
+    write_str(g_uf_soft, b);
+}
+
+static int uf_soft_ok(void)
+{
+    if (access(g_uf_soft, F_OK) != 0) return 1;
+    char b[32] = "";
+    if (read_line(g_uf_soft, b, sizeof b) < 0 || !b[0]) { unlink(g_uf_soft); return 1; }
+    for (int i = 0; b[i]; i++) if (b[i] < '0' || b[i] > '9') { unlink(g_uf_soft); return 1; }
+    long t = atol(b), now = uf_now_s();
+    if (now < t || now - t >= 120) {
+        unlink(g_uf_soft);
+        return 1;
+    }
+    return 0;
+}
+
+static void uf_lease_write(const char *proto, int orig, int is_ua)
+{
+    char lb[64];
+    snprintf(lb, sizeof lb, "%s %d %s\n", proto, orig, is_ua ? "ua" : "ma");
+    write_str(g_uf_lease, lb);
+}
+
+static int uf_lease_read(char *proto, size_t pn, int *orig, int *is_ua)
+{
+    char line[128] = "", p[32] = "", o[32] = "", u[16] = "";
     if (read_line(g_uf_lease, line, sizeof line) < 0 || !line[0]) return -1;
-    if (sscanf(line, "%31s %31s", p, o) < 2) return -1;
+    int n = sscanf(line, "%31s %31s %15s", p, o, u);
+    if (n < 2) return -1;
     if (strcmp(p, "ufcs") && strcmp(p, "pps")) return -1;
     for (int i = 0; o[i]; i++) if (o[i] < '0' || o[i] > '9') return -1;
     snprintf(proto, pn, "%s", p);
     *orig = atoi(o);
+    if (is_ua) *is_ua = (n >= 3 && !strcmp(u, "ua")) ? 1 : 0;
     return 0;
 }
 
 static void uf_release(const char *reason)
 {
     char proto[16] = "", node[MAXPATH + 300], fa[MAXPATH + 320];
-    int orig = 0;
+    int orig = 0, is_ua = g_uf_ua;
     if (access(g_uf_lease, F_OK) != 0) {
         g_uf_on = 0;
         g_uf_ma = 0;
+        g_uf_miss = 0;
+        g_uf_clamp = 0;
         return;
     }
-    if (uf_lease_read(proto, sizeof proto, &orig) < 0)
+    if (uf_lease_read(proto, sizeof proto, &orig, &is_ua) < 0)
         snprintf(proto, sizeof proto, "ufcs");
     if (uf_locate(proto, node, sizeof node) == 0) {
         snprintf(fa, sizeof fa, "%s/force_active", node);
         /* 先关 active 再写回原值，避免被仲裁弹回 */
-        write_str(fa, "0\n");
+        if (access(fa, F_OK) == 0) write_str(fa, "0\n");
         if (orig > 0) {
-            int cur = 0, is_ua = 0;
-            if (uf_read(node, &cur, &is_ua) == 0 && cur > orig)
-                uf_put(node, orig, is_ua);
+            int cur = 0, ua = is_ua;
+            if (uf_read_pinned(node, &cur, &ua, 1) == 0 && cur > orig)
+                uf_put(node, orig, ua);
         }
     }
     unlink(g_uf_lease);
@@ -2631,6 +2714,9 @@ static void uf_release(const char *reason)
     g_uf_on = 0;
     g_uf_proto[0] = 0;
     g_uf_ma = 0;
+    g_uf_ua = 0;
+    g_uf_miss = 0;
+    g_uf_clamp = 0;
     if (reason && *reason) log_msg("I", "charge", "UFCS 交还：%s", reason);
 }
 
@@ -2642,40 +2728,60 @@ static int uf_engage(const char *proto)
     snprintf(fa, sizeof fa, "%s/force_active", node);
     if (access(fv, W_OK) != 0) return -1;
 
+    int mv = 0;
+    if (uf_batt_mv(&mv) < 0) return -1;
+    int bt = batt_temp_ps();
+    if (bt <= -100 || bt >= g_c.ufcs_t) return -1;
+
     int orig = 0, is_ua = 0;
-    if (uf_read(node, &orig, &is_ua) < 0) orig = 0;
-    int ma = orig >= 800 ? orig : 1200;
+    if (uf_read_pinned(node, &orig, &is_ua, 0) < 0) {
+        uf_soft();
+        log_msg("I", "charge", "UFCS 票值读不到，先不接管（2 分钟后重试）");
+        return -1;
+    }
+    if (orig < 800 || orig > 12000) {
+        uf_soft();
+        log_msg("I", "charge", "UFCS 票值 %dmA 超出范围，先不接管（2 分钟后重试）", orig);
+        return -1;
+    }
+    int ma = orig > 6000 ? 6000 : orig;
 
     if (uf_put(node, ma, is_ua) < 0) {
         write_str(g_uf_hold, "1\n");
+        uf_cool();
         log_msg("W", "charge", "UFCS 节点写不进，本次开机不再尝试");
         return -1;
     }
     int rma = -1, rua = is_ua;
-    if (uf_read(node, &rma, &rua) < 0 || rma != ma) {
-        if (orig > 0) uf_put(node, orig, is_ua);
+    if (uf_read_pinned(node, &rma, &rua, 1) < 0 ||
+        rma < ma * 9 / 10 || rma > ma * 11 / 10) {
+        uf_put(node, orig, is_ua);
         write_str(g_uf_hold, "1\n");
-        log_msg("W", "charge", "UFCS force_val 回读不一致，本次开机不再尝试");
+        uf_cool();
+        log_msg("W", "charge", "UFCS force_val 回读不一致（写 %dmA 读 %dmA），本次开机不再尝试", ma, rma);
         return -1;
     }
     if (access(fa, F_OK) == 0) {
         if (write_str(fa, "1\n") < 0 || !uf_active_bit(node)) {
             write_str(fa, "0\n");
-            if (orig > 0) uf_put(node, orig, is_ua);
+            uf_put(node, orig, is_ua);
             write_str(g_uf_hold, "1\n");
+            uf_cool();
             log_msg("W", "charge", "UFCS force_active 不可写或未生效，本次开机不再尝试");
             return -1;
         }
     }
 
-    char lb[64], sb[64];
-    snprintf(lb, sizeof lb, "%s %d\n", proto, orig);
-    write_str(g_uf_lease, lb);
+    uf_lease_write(proto, orig, is_ua);
+    unlink(g_uf_soft);
     g_uf_on = 1;
     snprintf(g_uf_proto, sizeof g_uf_proto, "%s", proto);
     g_uf_ma = ma;
     g_uf_ua = is_ua;
-    snprintf(sb, sizeof sb, "%s %d %d\n", proto, g_uf_ma, g_c.ufcs_mv);
+    g_uf_miss = 0;
+    g_uf_clamp = 0;
+    char sb[64];
+    snprintf(sb, sizeof sb, "%s %d %d\n", proto, g_uf_ma, mv);
     write_str(g_uf_state, sb);
     log_msg("I", "charge", "UFCS 接管：协议=%s 起点=%dmA 目标=%dmV", proto, g_uf_ma, g_c.ufcs_mv);
     return 0;
@@ -2684,6 +2790,10 @@ static int uf_engage(const char *proto)
 static void uf_recover(void)
 {
     unlink(g_uf_hold);
+    unlink(g_uf_soft);
+    unlink(g_uf_cool);
+    g_uf_miss = 0;
+    g_uf_clamp = 0;
     if (access(g_uf_lease, F_OK) == 0) uf_release("启动自检");
 }
 
@@ -2694,8 +2804,9 @@ static void uf_tick(void)
 
     if (access(g_uf_lease, F_OK) == 0) {
         char lp[16] = "", node[MAXPATH + 300], fa[MAXPATH + 320];
-        int orig = 0;
-        if (uf_lease_read(lp, sizeof lp, &orig) < 0) snprintf(lp, sizeof lp, "ufcs");
+        int orig = 0, lua = g_uf_ua;
+        if (uf_lease_read(lp, sizeof lp, &orig, &lua) < 0) snprintf(lp, sizeof lp, "ufcs");
+        else g_uf_ua = lua;
         if (!g_c.ufcs_auto) { uf_release("已停用"); return; }
         if (prc < 0) {
             char msg[160];
@@ -2710,9 +2821,17 @@ static void uf_tick(void)
 
         char st[32];
         batt_status(st, sizeof st);
-        if (strcmp(st, "Charging") != 0) { uf_release("不在充电"); return; }
+        if (strcmp(st, "Charging") != 0) {
+            uf_release("不在充电");
+            unlink(g_uf_soft);
+            return;
+        }
 
         int bt = batt_temp_ps();
+        if (bt <= -100) {
+            uf_release("读不到电池温度");
+            return;
+        }
         if (bt >= g_c.ufcs_t) {
             char msg[48];
             snprintf(msg, sizeof msg, "电池 %d℃", bt);
@@ -2722,39 +2841,83 @@ static void uf_tick(void)
         }
         if (uf_locate(proto, node, sizeof node) < 0) { uf_release("节点消失"); return; }
         snprintf(fa, sizeof fa, "%s/force_active", node);
-        if (access(fa, F_OK) == 0 && !uf_active_bit(node)) {
-            uf_release("系统收回 force_active");
-            return;
+        if (access(fa, F_OK) == 0) {
+            if (uf_active_bit(node)) {
+                g_uf_miss = 0;
+            } else {
+                if (++g_uf_miss >= 3) {
+                    uf_release("系统收回 force_active");
+                    uf_cool();
+                    return;
+                }
+                if (write_str(fa, "1\n") < 0) {
+                    uf_release("force_active 写不进");
+                    uf_cool();
+                }
+                return;
+            }
         }
         if (g_uf_ma < 800) {
-            int cur = 0, is_ua = 0;
-            if (uf_read(node, &cur, &is_ua) == 0 && cur >= 800) { g_uf_ma = cur; g_uf_ua = is_ua; }
-            else g_uf_ma = 1200;
+            int cur = 0, ua = g_uf_ua;
+            if (uf_read_pinned(node, &cur, &ua, 1) == 0 && cur >= 800 && cur <= 12000) {
+                g_uf_ma = cur > 6000 ? 6000 : cur;
+                g_uf_ua = ua;
+            } else {
+                uf_release("票值异常");
+                uf_soft();
+                return;
+            }
         }
         int mv = 0;
         if (uf_batt_mv(&mv) < 0) return;
         int nxt = uf_next(g_uf_ma, mv);
-        if (nxt == g_uf_ma) return;
-        int cur = 0, is_ua = g_uf_ua;
-        if (uf_read(node, &cur, &is_ua) == 0) g_uf_ua = is_ua;
-        if (uf_put(node, nxt, is_ua) < 0) { uf_release("票值写不进"); return; }
-        g_uf_ma = nxt;
-        char sb[64];
-        snprintf(sb, sizeof sb, "%s %d %d\n", proto, g_uf_ma, mv);
-        write_str(g_uf_state, sb);
+        if (nxt != g_uf_ma) {
+            if (uf_put(node, nxt, g_uf_ua) < 0) { uf_release("票值写不进"); return; }
+            g_uf_ma = nxt;
+            g_uf_clamp = 0;
+            char sb[64];
+            snprintf(sb, sizeof sb, "%s %d %d\n", proto, g_uf_ma, mv);
+            write_str(g_uf_state, sb);
+            return;
+        }
+        if (mv < g_c.ufcs_mv - 80) {
+            int cur = 0, ua = g_uf_ua;
+            if (uf_read_pinned(node, &cur, &ua, 1) == 0 && cur < g_uf_ma) {
+                if (g_uf_clamp < 3) {
+                    if (uf_put(node, g_uf_ma, g_uf_ua) < 0) { uf_release("票值写不进"); return; }
+                    g_uf_clamp++;
+                } else if (cur >= 800) {
+                    g_uf_ma = cur;
+                    g_uf_clamp = 0;
+                    char sb[64];
+                    snprintf(sb, sizeof sb, "%s %d %d\n", proto, g_uf_ma, mv);
+                    write_str(g_uf_state, sb);
+                }
+            } else {
+                g_uf_clamp = 0;
+            }
+        } else {
+            g_uf_clamp = 0;
+        }
         return;
     }
 
     if (!g_c.ufcs_auto) return;
     if (access(g_uf_hold, F_OK) == 0) return;
-    if (prc < 0) return;
-    if (!g_screen_on) return;
     char st[32];
     batt_status(st, sizeof st);
-    if (strcmp(st, "Charging") != 0) return;
+    if (strcmp(st, "Charging") != 0) {
+        unlink(g_uf_soft);
+        return;
+    }
+    if (prc < 0) return;
+    if (!g_screen_on) return;
     int bt = batt_temp_ps();
-    if (bt >= g_c.ufcs_t) return;
+    if (bt <= -100 || bt >= g_c.ufcs_t) return;
     if (!uf_cool_ok()) return;
+    if (!uf_soft_ok()) return;
+    int mv = 0;
+    if (uf_batt_mv(&mv) < 0) return;
     uf_engage(proto);
 }
 
@@ -3512,6 +3675,7 @@ static void paths_init(void)
     snprintf(g_uf_lease, sizeof g_uf_lease, "%s/ufcs.lease", g_run);
     snprintf(g_uf_hold, sizeof g_uf_hold, "%s/ufcs.hold", g_run);
     snprintf(g_uf_cool, sizeof g_uf_cool, "%s/ufcs.cool", g_run);
+    snprintf(g_uf_soft, sizeof g_uf_soft, "%s/ufcs.soft", g_run);
     snprintf(g_uf_state, sizeof g_uf_state, "%s/ufcs.state", g_run);
     snprintf(g_spoof_flag, sizeof g_spoof_flag, "%s/spoof.pending", g_run);
     snprintf(g_sensor, sizeof g_sensor, "%s/sensor", g_run);
@@ -3558,7 +3722,7 @@ static int next_tick(void)
     int t = g_c.tick;
     if (t > 10 && ((g_emul_last > 0 && g_emul_ok == 1) || g_spoof_ok[SC_BATT] ||
                    g_spoof_ok[SC_CORE] || g_spoof_ok[SC_NONCORE] || scr_active() ||
-                   access(g_unlock_orig, F_OK) == 0))
+                   access(g_unlock_orig, F_OK) == 0 || access(g_uf_lease, F_OK) == 0))
         t = 10;
     return t;
 }

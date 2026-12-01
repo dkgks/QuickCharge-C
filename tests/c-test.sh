@@ -845,7 +845,7 @@ sleep 7
 chk "拔电时撤销电池温区伪装" "$(val "$(z thermal_zone0)/temp")" "36000"
 daemon_stop
 
-echo "[28] 原生 ufcs：MMS 优先、µA 节点、2S 折半 2s 步进、Full 交还与多协议避让"
+echo "[28] 原生 ufcs：MMS 优先、µA 节点、2S 折半 2s 步进、Full 交还、软退避、白名单、3 拍防抖与 CC 守卫"
 setup
 state charge 30
 mkdir -p "$ROOT/proc/oplus-votable/UFCS_CURR" \
@@ -867,6 +867,7 @@ sleep 6
 chk "qcmon 自动接管 UFCS force_active=1" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "1"
 has "qcmon 记录 UFCS 接管" "UFCS 接管：" "$BASE/data/log.txt"
 [ -f "$BASE/data/run/ufcs.lease" ] && ok "qcmon 写租约 ufcs.lease" || bad "qcmon 未写 ufcs.lease"
+chk "qcmon 租约含单位三字段" "$(cat "$BASE/data/run/ufcs.lease" 2>/dev/null | tr -d '\r\n')" "ufcs 1500 ua"
 chk "2S 7600mV 2s 切片比例加票 >=1800000µA" "$([ "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_val")" -ge 1800000 ] && echo 1 || echo 0)" "1"
 printf 'Full\n' >"$ROOT/sys/class/power_supply/battery/status"
 sleep 4
@@ -880,6 +881,73 @@ printf '0\n' >"$ROOT/sys/class/oplus_mms/pps/data"
 printf 'ufcs_auto=0\n' >>"$BASE/data/state.conf"
 sleep 4
 chk "ufcs_auto=0 停用时不接管" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "0"
+daemon_stop
+
+# 28b. force_val=0 软退避（不猜 1200、不落 ufcs.hold、落 ufcs.soft）
+setup
+state charge 30
+mkdir -p "$ROOT/proc/oplus-votable/UFCS_CURR" \
+         "$ROOT/sys/class/oplus_mms/ufcs"
+printf '0\n' >"$ROOT/sys/class/oplus_mms/ufcs/item_id"
+printf '1\n' >"$ROOT/sys/class/oplus_mms/ufcs/data"
+printf '0\n' >"$ROOT/proc/oplus-votable/UFCS_CURR/force_val"
+printf '0\n' >"$ROOT/proc/oplus-votable/UFCS_CURR/force_active"
+screen_on
+daemon_start
+sleep 4
+chk "force_val=0 不接管 force_active=0" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "0"
+chk "force_val=0 不再猜写 1200" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_val")" "0"
+[ -f "$BASE/data/run/ufcs.soft" ] && ok "force_val=0 写入 ufcs.soft 软退避" || bad "未写入 ufcs.soft"
+[ ! -f "$BASE/data/run/ufcs.hold" ] && ok "force_val=0 不写死 ufcs.hold" || bad "误写入 ufcs.hold"
+daemon_stop
+
+# 28c. 模糊扫描白名单：忽略 UFCS_DISABLE，命中 ufcs_curr_alt
+setup
+state charge 30
+mkdir -p "$ROOT/proc/oplus-votable/UFCS_DISABLE" \
+         "$ROOT/proc/oplus-votable/ufcs_curr_alt" \
+         "$ROOT/sys/class/oplus_mms/ufcs"
+printf '0\n'    >"$ROOT/sys/class/oplus_mms/ufcs/item_id"
+printf '1\n'    >"$ROOT/sys/class/oplus_mms/ufcs/data"
+printf '1500\n' >"$ROOT/proc/oplus-votable/UFCS_DISABLE/force_val"
+printf '0\n'    >"$ROOT/proc/oplus-votable/UFCS_DISABLE/force_active"
+printf '1500\n' >"$ROOT/proc/oplus-votable/ufcs_curr_alt/force_val"
+printf '0\n'    >"$ROOT/proc/oplus-votable/ufcs_curr_alt/force_active"
+screen_on
+daemon_start
+sleep 4
+chk "模糊扫描忽略 UFCS_DISABLE" "$(val "$ROOT/proc/oplus-votable/UFCS_DISABLE/force_active")" "0"
+chk "模糊扫描命中 ufcs_curr_alt" "$(val "$ROOT/proc/oplus-votable/ufcs_curr_alt/force_active")" "1"
+daemon_stop
+
+# 28d. CC 恒流段防降流（含 µA 读 0 不降级）与 force_active 3 拍防抖 + 冷却
+setup
+state charge 30
+mkdir -p "$ROOT/proc/oplus-votable/UFCS_CURR" \
+         "$ROOT/sys/class/oplus_mms/ufcs"
+printf '0\n'       >"$ROOT/sys/class/oplus_mms/ufcs/item_id"
+printf '1\n'       >"$ROOT/sys/class/oplus_mms/ufcs/data"
+printf '6000000\n' >"$ROOT/proc/oplus-votable/UFCS_CURR/force_val"
+printf '0\n'       >"$ROOT/proc/oplus-votable/UFCS_CURR/force_active"
+printf '7600000\n' >"$ROOT/sys/class/power_supply/battery/voltage_now"
+screen_on
+daemon_start
+sleep 4
+chk "6000mA µA 节点已接管" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "1"
+printf '0\n' >"$ROOT/proc/oplus-votable/UFCS_CURR/force_val"
+sleep 4
+chk "CC 守卫在 force_val 归零后按 µA 重写 6000000" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_val")" "6000000"
+printf '0\n' >"$ROOT/proc/oplus-votable/UFCS_CURR/force_active"
+sleep 4
+chk "force_active 单拍丢失自动补回 1" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "1"
+[ -f "$BASE/data/run/ufcs.lease" ] && ok "单拍丢失保持租约" || bad "单拍丢失误交还"
+for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+    printf '0\n' >"$ROOT/proc/oplus-votable/UFCS_CURR/force_active"
+    sleep 0.5
+done
+[ ! -f "$BASE/data/run/ufcs.lease" ] && ok "force_active 连丢 3 拍交还租约" || bad "连丢 3 拍未交还租约"
+[ -f "$BASE/data/run/ufcs.cool" ] && ok "连丢 3 拍写入 ufcs.cool 冷却" || bad "连丢 3 拍未写 ufcs.cool"
+has "连丢 3 拍记系统收回日志" "系统收回 force_active" "$BASE/data/log.txt"
 daemon_stop
 
 echo

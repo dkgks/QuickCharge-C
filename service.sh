@@ -34,7 +34,7 @@ if [ -f "$SD_LOG" ] && ! sd_log_is_current; then
     sd_log_reset
     sd_info boot "清理上一轮日志（post-fs-data 未执行）"
 fi
-rm -f "$SD_RUN/hb" "$SD_RUN/sensor" "$SD_RUN/shell.state" 2>/dev/null
+rm -f "$SD_RUN/hb" "$SD_RUN/sensor" "$SD_RUN/shell.state" "$SD_RUN/ufcs.cool" "$SD_RUN/ufcs.soft" 2>/dev/null
 
 sd_apply_state() {
     local mode c nc
@@ -168,7 +168,7 @@ sd_daemon() {
             _sd_sp=""
             left=$((left - step))
             [ "${_sd_reload:-0}" = 1 ] && break
-            [ "${_sd_hot_cut:-0}" = 1 ] || sd_uf_tick
+            [ "$left" -gt 0 ] && { [ "${_sd_hot_cut:-0}" = 1 ] || sd_uf_tick; }
         done
     }
 
@@ -291,7 +291,7 @@ sd_daemon() {
         _ws=$tick
         if [ "$_ws" -gt 10 ]; then
             if { [ -n "$_sd_last_out" ] && [ "$_sd_last_out" != 0 ]; } ||
-               [ -f "$SD_UNLOCK_ORIG" ]; then
+               [ -f "$SD_UNLOCK_ORIG" ] || [ -f "$SD_UF_LEASE" ]; then
                 _ws=10
             fi
         fi

@@ -49,6 +49,28 @@ chk "两条同时在线判 unknown" "$(run 'sd_proto_resolve; printf %s "$_sd_pr
 setup
 printf '13\n' >"$BASE/chg/charge_technology"
 chk "MMS 全离线退回 tech" "$(run 'sd_proto_resolve; printf %s "$_sd_proto"')" "vooc"
+setup
+printf '14\n' >"$BASE/chg/charge_technology"
+chk "tech=14 残留 force_val(active=0) 不误判 ufcs" "$(run 'sd_proto_resolve; printf %s "$_sd_proto"')" "pd"
+setup
+printf '14\n' >"$BASE/chg/charge_technology"
+printf '1500\n' >"$BASE/vot/UFCS_CURR/val"
+chk "tech=14 + votable val>0 判 ufcs" "$(run 'sd_proto_resolve; printf %s "$_sd_proto"')" "ufcs"
+setup
+printf '14\n' >"$BASE/chg/charge_technology"
+printf '2000\n' >"$BASE/vot/PPS_CURR/val"
+chk "tech=14 + PPS val>0 判 pps" "$(run 'sd_proto_resolve; printf %s "$_sd_proto"')" "pps"
+setup
+printf '14\n' >"$BASE/chg/charge_technology"
+printf '1500\n' >"$BASE/vot/UFCS_CURR/val"
+printf 'SUPERVOOC\n' >"$BASE/chg/real_type"
+chk "VOOC 字样压过 votable" "$(run 'sd_proto_resolve; printf %s "$_sd_proto"')" "vooc"
+setup
+printf '14\n' >"$BASE/chg/charge_technology"
+printf '1\n' >"$BASE/vot/UFCS_CURR/force_active"
+chk "未自持租约时 force_active=1 判 ufcs" "$(run 'sd_proto_resolve; printf %s "$_sd_proto"')" "ufcs"
+chk "自持租约且无 val 不自锁死在 ufcs" "$(run 'mkdir -p "$SD_RUN"; printf "ufcs 1500 ma\n" >"$SD_RUN/ufcs.lease"
+        sd_proto_resolve; printf %s "$_sd_proto"')" "pd"
 
 echo "[2] 缓存失效：协议变了要能重判"
 setup; mms_on ufcs
@@ -63,9 +85,47 @@ echo "[3] 自动接管：检测到公有快充就写票，不需要开关"
 setup; mms_on ufcs
 chk "force_active 置 1" "$(run 'sd_uf_tick; cat "$SD_VOTABLE/UFCS_CURR/force_active"')" "1"
 chk "lease 落盘" "$(run 'sd_uf_tick; test -f "$SD_RUN/ufcs.lease" && echo yes')" "yes"
-chk "lease 记了原始票值" "$(run 'sd_uf_tick; cat "$SD_RUN/ufcs.lease"')" "ufcs 1500"
+chk "lease 记了原始票值与单位" "$(run 'sd_uf_tick; cat "$SD_RUN/ufcs.lease"')" "ufcs 1500 ma"
 setup; mms_on pps
 chk "PPS 走 PPS 节点" "$(run 'sd_uf_tick; cat "$SD_VOTABLE/PPS_CURR/force_active"')" "1"
+setup; mms_on ufcs
+printf '0\n' >"$BASE/vot/UFCS_CURR/force_val"
+chk "force_val=0 不接管不猜 1200" "$(run 'sd_uf_tick
+        printf "%s:%s:%s:%s" "$(cat "$SD_VOTABLE/UFCS_CURR/force_active")" "$(cat "$SD_VOTABLE/UFCS_CURR/force_val")" \
+            "$(test -f "$SD_RUN/ufcs.soft" && echo soft || echo no)" "$(test -f "$SD_RUN/ufcs.hold" && echo hold || echo no)"')" "0:0:soft:no"
+setup; mms_on ufcs
+printf 'bad\n' >"$BASE/vot/UFCS_CURR/force_val"
+chk "force_val 不可读落 soft 不落 hold" "$(run 'sd_uf_tick
+        printf "%s:%s:%s" "$(cat "$SD_VOTABLE/UFCS_CURR/force_active")" \
+            "$(test -f "$SD_RUN/ufcs.soft" && echo soft || echo no)" "$(test -f "$SD_RUN/ufcs.hold" && echo hold || echo no)"')" "0:soft:no"
+setup; mms_on ufcs
+printf '0\n' >"$BASE/vot/UFCS_CURR/force_val"
+chk "soft 退避期内阻断、期满恢复、拔线清零" "$(run 'SD_UPTIME=1000 sd_uf_tick
+        printf "1500\n" >"$SD_VOTABLE/UFCS_CURR/force_val"
+        SD_UPTIME=1050 sd_uf_tick; a1=$(cat "$SD_VOTABLE/UFCS_CURR/force_active")
+        SD_UPTIME=1120 sd_uf_tick; a2=$(cat "$SD_VOTABLE/UFCS_CURR/force_active")
+        printf "%s:%s" "$a1" "$a2"')" "0:1"
+setup; mms_on ufcs
+printf '0\n' >"$BASE/vot/UFCS_CURR/force_val"
+chk "拔线清除 ufcs.soft" "$(run 'SD_UPTIME=1000 sd_uf_tick
+        printf "Discharging\n" >"$SD_PS/battery/status"
+        SD_UPTIME=1010 sd_uf_tick
+        test -f "$SD_RUN/ufcs.soft" && echo kept || echo cleared')" "cleared"
+setup; mms_on ufcs
+chk "cool 冷却期内阻断、300s 后恢复" "$(run 'SD_UPTIME=2000 sd_uf_cool
+        SD_UPTIME=2100 sd_uf_tick; a1=$(cat "$SD_VOTABLE/UFCS_CURR/force_active")
+        SD_UPTIME=2300 sd_uf_tick; a2=$(cat "$SD_VOTABLE/UFCS_CURR/force_active")
+        printf "%s:%s" "$a1" "$a2"')" "0:1"
+setup; mms_on ufcs
+chk "跨重启 uptime 回绕自动清 soft 与 cool" "$(run 'mkdir -p "$SD_RUN"
+        printf "50000\n" >"$SD_RUN/ufcs.soft"
+        printf "50000\n" >"$SD_RUN/ufcs.cool"
+        SD_UPTIME=60 sd_uf_tick
+        cat "$SD_VOTABLE/UFCS_CURR/force_active"')" "1"
+setup; mms_on ufcs
+run 'sd_uf_tick' >/dev/null
+chk "跨进程 sd_uf_line 显示实际票值" "$(run 'sd_uf_line')" "ufcs 接管中 1500mA"
+chk "停用状态行带恢复提示" "$(run 'rm -f "$SD_RUN/ufcs.lease"; sd_state_set ufcs_auto 0; sd_uf_line')" "已停用（action.sh ufcs on 可恢复）"
 
 echo "[4] 不该接管的情形"
 setup; mms_on vooc
@@ -99,9 +159,27 @@ setup; mms_on ufcs
 chk "息屏时交还" "$(run 'sd_uf_tick
         _sd_screen_on=0; sd_uf_tick; cat "$SD_VOTABLE/UFCS_CURR/force_active"')" "0"
 setup; mms_on ufcs
-chk "系统收回 active 就放手" "$(run 'sd_uf_tick
-        printf "0\n" >"$SD_VOTABLE/UFCS_CURR/force_active"
-        sd_uf_tick; test -f "$SD_RUN/ufcs.lease" || echo gone')" "gone"
+chk "UFCS 直切 PPS 释放旧节点租约" "$(run 'sd_uf_tick
+        printf "0\n" >"$SD_MMS/ufcs/data"; printf "1\n" >"$SD_MMS/pps/data"
+        sd_uf_tick
+        printf "%s:%s" "$(cat "$SD_VOTABLE/UFCS_CURR/force_active")" "$(test -f "$SD_RUN/ufcs.lease" && echo kept || echo gone)"')" "0:gone"
+setup; mms_on ufcs
+chk "电池温度不可读 fail-closed（未接管拒接/已接管交还）" "$(run 'rm -f "$SD_PS/battery/temp"
+        sd_uf_tick; a1=$(cat "$SD_VOTABLE/UFCS_CURR/force_active")
+        printf "330\n" >"$SD_PS/battery/temp"; sd_uf_tick
+        am=$(cat "$SD_VOTABLE/UFCS_CURR/force_active")
+        rm -f "$SD_PS/battery/temp"; sd_uf_tick
+        a2=$(cat "$SD_VOTABLE/UFCS_CURR/force_active")
+        printf "%s:%s:%s" "$a1" "$am" "$a2"')" "0:1:0"
+setup; mms_on ufcs
+chk "系统收回 active 先补写，连丢 3 拍放手并冷却" "$(run 'sd_uf_tick
+        printf "0\n" >"$SD_VOTABLE/UFCS_CURR/force_active"; sd_uf_tick
+        r1="$(cat "$SD_VOTABLE/UFCS_CURR/force_active"):$(test -f "$SD_RUN/ufcs.lease" && echo L || echo G)"
+        printf "0\n" >"$SD_VOTABLE/UFCS_CURR/force_active"; sd_uf_tick
+        r2="$(cat "$SD_VOTABLE/UFCS_CURR/force_active"):$(test -f "$SD_RUN/ufcs.lease" && echo L || echo G)"
+        printf "0\n" >"$SD_VOTABLE/UFCS_CURR/force_active"; sd_uf_tick
+        r3="$(test -f "$SD_RUN/ufcs.lease" && echo L || echo G):$(test -s "$SD_RUN/ufcs.cool" && echo C || echo N)"
+        printf "%s|%s|%s" "$r1" "$r2" "$r3"')" "1:L|1:L|G:C"
 setup; mms_on ufcs
 printf '3800000\n' >"$BASE/ps/battery/voltage_now"
 chk "原票值写回" "$(run 'sd_uf_tick; sd_uf_tick
@@ -133,11 +211,43 @@ setup; mms_on ufcs
 printf '7600000\n' >"$BASE/ps/battery/voltage_now"
 chk "双电芯 7600mV 折半 3800mV 升 300mA" "$(run 'sd_uf_tick; sd_uf_tick; cat "$SD_VOTABLE/UFCS_CURR/force_val"')" "1800"
 setup; mms_on ufcs
+printf '5500000\n' >"$BASE/ps/battery/voltage_now"
+chk "双电芯低压 5500mV 折半 2750mV 正常升流" "$(run 'sd_uf_tick; sd_uf_tick; cat "$SD_VOTABLE/UFCS_CURR/force_val"')" "1900"
+setup; mms_on ufcs
 rm -rf "$BASE/vot/UFCS_CURR"
+mkdir -p "$BASE/vot/UFCS_DISABLE" "$BASE/vot/UFCS_VOL"
+printf '1500\n' >"$BASE/vot/UFCS_DISABLE/force_val"
+printf '0\n' >"$BASE/vot/UFCS_DISABLE/force_active"
+printf '1500\n' >"$BASE/vot/UFCS_VOL/force_val"
+printf '0\n' >"$BASE/vot/UFCS_VOL/force_active"
+chk "模糊扫描排除 UFCS_DISABLE 与 UFCS_VOL" "$(run 'sd_uf_tick
+        printf "%s:%s" "$(cat "$SD_VOTABLE/UFCS_DISABLE/force_active")" "$(cat "$SD_VOTABLE/UFCS_VOL/force_active")"')" "0:0"
 mkdir -p "$BASE/vot/ufcs_curr_alt"
 printf '1500\n' >"$BASE/vot/ufcs_curr_alt/force_val"
 printf '0\n' >"$BASE/vot/ufcs_curr_alt/force_active"
-chk "模糊扫描识别 ufcs_curr_alt" "$(run 'sd_uf_tick; cat "$SD_VOTABLE/ufcs_curr_alt/force_active"')" "1"
+chk "模糊扫描跳过 DISABLE 命中 ufcs_curr_alt" "$(run 'sd_uf_tick
+        printf "%s:%s" "$(cat "$SD_VOTABLE/UFCS_DISABLE/force_active")" "$(cat "$SD_VOTABLE/ufcs_curr_alt/force_active")"')" "0:1"
+setup; mms_on ufcs
+printf '1500000\n' >"$BASE/vot/UFCS_CURR/force_val"
+chk "µA 节点回滚不降级为 mA" "$(run 'chmod 444 "$SD_VOTABLE/UFCS_CURR/force_active"
+        sd_uf_tick || true
+        cat "$SD_VOTABLE/UFCS_CURR/force_val"')" "1500000"
+setup; mms_on ufcs
+printf '6000000\n' >"$BASE/vot/UFCS_CURR/force_val"
+printf '3800000\n' >"$BASE/ps/battery/voltage_now"
+chk "恒流段 CC 守卫：µA 节点被清 0 后按 µA 写回 6000000" "$(run 'sd_uf_tick
+        printf "0\n" >"$SD_VOTABLE/UFCS_CURR/force_val"
+        sd_uf_tick
+        cat "$SD_VOTABLE/UFCS_CURR/force_val"')" "6000000"
+setup; mms_on ufcs
+printf '6000\n' >"$BASE/vot/UFCS_CURR/force_val"
+printf '3800000\n' >"$BASE/ps/battery/voltage_now"
+chk "恒流段持续被内核钳位 3000mA：3 次重试后接受防死循环" "$(run 'sd_uf_tick
+        for _i in 1 2 3 4; do
+            printf "3000\n" >"$SD_VOTABLE/UFCS_CURR/force_val"
+            sd_uf_tick
+        done
+        cat "$SD_RUN/ufcs.state"')" "ufcs 3000 3800"
 
 echo "[9] 联动：FCC 亮屏让位 / hot_cutoff 交还 / 回滚保护"
 setup; mms_on ufcs

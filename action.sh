@@ -235,14 +235,17 @@ sd_do_json() {
         "$([ "$(sd_state_get chg_unlock 0)" = 1 ] && echo true || echo false)"
     sd_proto_forget
     sd_proto_resolve
-    local _ufp="" _ufma=0 _ufmv=0
+    local _ufp="" _ufma=0 _ufmv=0 _ufhold=0 _ufsoft=0 _ufcool=0
     [ -s "$SD_UF_STATE" ] && read -r _ufp _ufma _ufmv <"$SD_UF_STATE" 2>/dev/null
     case "$_ufma" in ''|*[!0-9]*) _ufma=0 ;; esac
     case "$_ufmv" in ''|*[!0-9]*) _ufmv=0 ;; esac
-    printf '"proto":"%s","uf":"%s","uf_auto":%s,"uf_ma":%s,"uf_mv":%s,"uf_t":%s,"uf_tgt":%s,' \
+    [ -f "$SD_UF_HOLD" ] && _ufhold=1
+    sd_uf_soft_ok || _ufsoft=1
+    sd_uf_cool_ok || _ufcool=1
+    printf '"proto":"%s","uf":"%s","uf_auto":%s,"uf_ma":%s,"uf_mv":%s,"uf_t":%s,"uf_tgt":%s,"uf_hold":%s,"uf_soft":%s,"uf_cool":%s,' \
         "${_sd_proto:-unknown}" "$(sd_uf_state)" "$(sd_state_int ufcs_auto 1 0 1)" \
         "$_ufma" "$_ufmv" "$(sd_state_int ufcs_t 42 36 60)" \
-        "$(sd_state_int ufcs_mv 4400 4000 4600)"
+        "$(sd_state_int ufcs_mv 4400 4000 4600)" "$_ufhold" "$_ufsoft" "$_ufcool"
     printf '"log_level":%s,"tick":%s,"mounted":%s,"daemon":%s,"daemon_age":%s,"boot_count":%s,"safety":%s,' \
         "$(sd_state_int log_level 0 0 4)" "$(sd_state_int tick 15 5 300)" \
         "$mt" "$dm" "$dage" "$bc" "$([ "$bc" -gt 3 ] && echo true || echo false)"
@@ -537,7 +540,7 @@ case "$1" in
              esac ;;
     ufcs)    shift
              case "${1:-on}" in
-                 on)  sd_state_set ufcs_auto 1; rm -f "$SD_UF_HOLD" "$SD_UF_COOL" 2>/dev/null
+                 on)  sd_state_set ufcs_auto 1; rm -f "$SD_UF_HOLD" "$SD_UF_COOL" "$SD_UF_SOFT" 2>/dev/null
                       sd_info cmd "UFCS/PPS 自动提流 → 开"
                       echo "UFCS/PPS 自动提流：开" ;;
                  off) sd_state_set ufcs_auto 0; sd_uf_release "手动停用"

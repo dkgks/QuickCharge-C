@@ -702,6 +702,9 @@
       : "解除 HAL 温控降档，原值自动备份";
     var ufOn = d.uf === "on";
     var ufAuto = Number(d.uf_auto) !== 0;
+    var ufHold = Number(d.uf_hold) === 1;
+    var ufCool = Number(d.uf_cool) === 1;
+    var ufSoft = Number(d.uf_soft) === 1;
     var pr = String(d.proto || "").toLowerCase();
     var prName = { ufcs: "UFCS", pps: "PPS", vooc: "VOOC", pd: "PD",
                    none: "未接电源", unknown: "无法识别" }[pr] || "未知";
@@ -709,15 +712,25 @@
     var ufT = Number(d.uf_t) || 42;
     var ufTgt = Number(d.uf_tgt) || 4400;
     $("ufV").textContent = ufOn ? ((d.uf_ma || 0) + "mA")
-      : (!ufAuto ? "已停用" : (prOk ? "待接管" : "不适用"));
+      : (!ufAuto ? "已停用"
+        : (ufHold ? "节点不可写"
+          : (ufCool ? "冷却中"
+            : (ufSoft ? "退避重试"
+              : (prOk ? "待接管" : "不适用")))));
     $("ufAuto").checked = ufAuto;
     $("ufHint").textContent = ufOn
       ? "接管中 · 目标 " + ufTgt + "mV · 到 " + ufT + "℃ 交还"
       : (!ufAuto
           ? "已手动关闭；打开上方开关可恢复"
-          : (prOk
-              ? "已检测到 " + prName + "，握手中；接通后自动接管"
-              : "当前协议 " + prName + "，不写入；换 UFCS / PPS 充电器才生效"));
+          : (ufHold
+              ? "本机 votable 节点不可写或拒绝，本次开机暂停（开关可重置）"
+              : (ufCool
+                  ? "触发温度或收回保护，冷却 5 分钟后自动重试"
+                  : (ufSoft
+                      ? "握手票值尚未就绪，退避 2 分钟后自动重试"
+                      : (prOk
+                          ? "已检测到 " + prName + "，握手中；接通后自动接管"
+                          : "当前协议 " + prName + "，不写入；换 UFCS / PPS 充电器才生效")))));
     var ct = (d.core && d.core !== "off") ? Number(d.core) : 0;
     var xp = [];
     if (bsp > 0) xp.push("电池 " + bsp + "℃");
