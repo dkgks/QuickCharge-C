@@ -1988,372 +1988,6 @@ static void unlock_tick(void)
     }
 }
 
-/* ---------------------------------------------------------------- 协议投票接管 */
-static int g_vote_on = 0;
-static char g_vote_proto[16] = "";
-static int g_vote_ma = 0;
-static int g_vote_at = 0;
-static char g_vote_why[128] = "";
-
-static void read_boot_id(char *out, size_t n)
-{
-    const char *e = getenv("SD_BOOT_ID");
-    if (e && *e) { snprintf(out, n, "%s", e); return; }
-    char p[MAXPATH], b[96] = "";
-    if (read_line(rp("/proc/sys/kernel/random/boot_id", p, sizeof p), b, sizeof b) == 0) {
-        b[strcspn(b, " \t\r\n")] = 0;
-        snprintf(out, n, "%s", b);
-    } else {
-        out[0] = 0;
-    }
-}
-
-static int vote_max_for(const char *proto)
-{
-    if (g_c.vote_max > 0) return g_c.vote_max;
-    if (!strcmp(proto, "ufcs")) return 10900;
-    if (!strcmp(proto, "pps")) return 5800;
-    return 5000;
-}
-
-static const char *vote_name(const char *proto)
-{
-    if (!strcmp(proto, "ufcs")) return "UFCS";
-    if (!strcmp(proto, "pps")) return "PPS";
-    return proto;
-}
-
-static int vote_node_path(const char *proto, char *out, size_t n)
-{
-    if (!strcmp(proto, "ufcs")) { snprintf(out, n, "%s/UFCS_CURR", g_votable); return 0; }
-    if (!strcmp(proto, "pps"))  { snprintf(out, n, "%s/PPS_CURR", g_votable); return 0; }
-    return -1;
-}
-
-static int vote_proto(char *out, size_t n)
-{
-    long tech = -1, vooc = -1;
-    char p[MAXPATH + 64];
-    if (oplus_num("charge_technology", &tech) == 0 && tech >= 1 && tech <= 13) {
-        snprintf(g_vote_why, sizeof g_vote_why, "当前协议为 VOOC(tech=%ld)", tech);
-        return -1;
-    }
-
-    const char *cands[6];
-    int ci = 0;
-    char p0[MAXPATH + 32], p1[MAXPATH + 32], p2[MAXPATH + 32], p3[MAXPATH + 32], p4[MAXPATH + 32];
-    if (g_oplus_usb[0]) {
-        snprintf(p0, sizeof p0, "%s/real_type", g_oplus_usb); cands[ci++] = p0;
-        snprintf(p1, sizeof p1, "%s/type", g_oplus_usb);      cands[ci++] = p1;
-    }
-    snprintf(p2, sizeof p2, "%s/usb/real_type", g_ps);        cands[ci++] = p2;
-    snprintf(p3, sizeof p3, "%s/usb/type", g_ps);             cands[ci++] = p3;
-    snprintf(p4, sizeof p4, "%s/battery/charge_type", g_ps);  cands[ci++] = p4;
-
-    char all[256] = "";
-    size_t ao = 0;
-    for (int i = 0; i < ci; i++) {
-        char b[64] = "";
-        if (read_line(cands[i], b, sizeof b) < 0 || !b[0]) continue;
-        b[strcspn(b, "\r\n")] = 0;
-        if (ao + strlen(b) + 2 < sizeof all) {
-            ao += (size_t)snprintf(all + ao, sizeof all - ao, "%s%s", ao ? " " : "", b);
-        }
-    }
-    if (strcasestr(all, "vooc") || strcasestr(all, "dart") || strcasestr(all, "flash")) {
-        snprintf(g_vote_why, sizeof g_vote_why, "当前协议为私有快充");
-        return -1;
-    }
-    if (oplus_num("voocchg_ing", &vooc) == 0 && vooc == 1) {
-        snprintf(g_vote_why, sizeof g_vote_why, "voocchg_ing=1");
-        return -1;
-    }
-    if (g_oplus_usb[0]) {
-        snprintf(p, sizeof p, "%s/voocchg_ing", g_oplus_usb);
-        if (path_num(p, &vooc) == 0 && vooc == 1) {
-            snprintf(g_vote_why, sizeof g_vote_why, "voocchg_ing=1");
-            return -1;
-        }
-    }
-    if (strcasestr(all, "pps"))  { snprintf(out, n, "pps");  return 0; }
-    if (strcasestr(all, "ufcs")) { snprintf(out, n, "ufcs"); return 0; }
-    snprintf(g_vote_why, sizeof g_vote_why, "当前协议不支持投票（%s）", all[0] ? all : "unknown");
-    return -1;
-}
-
-static int vote_online(const char *proto)
-{
-    char p1[MAXPATH + 48], p2[MAXPATH + 48];
-    snprintf(p1, sizeof p1, "%s/%s/item_id", g_oplus_mms, proto);
-    if (access(p1, F_OK) != 0) return 0;
-    snprintf(p2, sizeof p2, "%s/%s/data", g_oplus_mms, proto);
-    int v1 = -1, v2 = -1;
-    if (read_int(p1, &v1) < 0 || v1 != 0) return -1;
-    if (read_int(p2, &v2) < 0 || v2 != 1) return -1;
-    return 0;
-}
-
-static int vote_lease_read(char *proto, size_t pn, int *orig, char *boot, size_t bn)
-{
-    char line[160] = "";
-    if (read_line(g_vote_lease, line, sizeof line) < 0 || !line[0]) return -1;
-    char p[32] = "", o[32] = "", b[96] = "";
-    int k = sscanf(line, "%31s %31s %95s", p, o, b);
-    if (k < 2) return -1;
-    if (strcmp(p, "ufcs") && strcmp(p, "pps")) return -1;
-    for (int i = 0; o[i]; i++) if (o[i] < '0' || o[i] > '9') return -1;
-    snprintf(proto, pn, "%s", p);
-    *orig = atoi(o);
-    snprintf(boot, bn, "%s", k >= 3 ? b : "");
-    return 0;
-}
-
-static void vote_lease_write(const char *proto, int orig, const char *boot)
-{
-    char b[160];
-    snprintf(b, sizeof b, "%s %d %s\n", proto, orig, boot);
-    write_str(g_vote_lease, b);
-}
-
-static int vote_unsafe(void)
-{
-    if (access(g_vote_hold, F_OK) == 0) return 1;
-    if (access(g_vote_cool, F_OK) == 0) {
-        int until = 0;
-        if (read_int(g_vote_cool, &until) == 0 && until > 0) {
-            if (up_ticks() < until) return 1;
-        }
-        unlink(g_vote_cool);
-    }
-    return 0;
-}
-
-static int vote_apply(const char *proto)
-{
-    char node[MAXPATH + 32], fv[MAXPATH + 48], fa[MAXPATH + 48];
-    if (vote_node_path(proto, node, sizeof node) < 0) return -1;
-    snprintf(fv, sizeof fv, "%s/force_val", node);
-    snprintf(fa, sizeof fa, "%s/force_active", node);
-    if (access(fv, F_OK) != 0) {
-        snprintf(g_vote_why, sizeof g_vote_why, "节点不存在（%s）", node);
-        return -1;
-    }
-    if (access(fv, W_OK) != 0) {
-        snprintf(g_vote_why, sizeof g_vote_why, "force_val 只读");
-        return -1;
-    }
-    int orig = 0;
-    if (read_int(fv, &orig) < 0) {
-        snprintf(g_vote_why, sizeof g_vote_why, "读不到 force_val");
-        return -1;
-    }
-    if (orig < 0) orig = 0;
-
-    int ma = g_c.vote_init;
-    int maxv = vote_max_for(proto);
-    if (ma > maxv) ma = maxv;
-
-    char mab[24], origb[24];
-    snprintf(mab, sizeof mab, "%d", ma);
-    snprintf(origb, sizeof origb, "%d", orig);
-
-    if (write_str(fv, mab) < 0) {
-        snprintf(g_vote_why, sizeof g_vote_why, "写 force_val 失败");
-        return -1;
-    }
-    if (write_str(fa, "1") < 0) {
-        write_str(fv, origb);
-        snprintf(g_vote_why, sizeof g_vote_why, "force_active 不可写（内核未开放 override）");
-        return -1;
-    }
-    int rv = -1, ra = -1;
-    if (read_int(fv, &rv) < 0 || rv != ma) {
-        write_str(fa, "0");
-        write_str(fv, origb);
-        snprintf(g_vote_why, sizeof g_vote_why, "force_val 回读不一致");
-        return -1;
-    }
-    if (read_int(fa, &ra) < 0 || ra != 1) {
-        snprintf(g_vote_why, sizeof g_vote_why, "force_active 回读不是 1");
-        return -1;
-    }
-
-    char bid[96];
-    read_boot_id(bid, sizeof bid);
-    vote_lease_write(proto, orig, bid);
-    g_vote_on = 1;
-    snprintf(g_vote_proto, sizeof g_vote_proto, "%s", proto);
-    g_vote_ma = ma;
-    g_vote_at = up_ticks();
-    g_vote_why[0] = 0;
-    log_msg("I", "vote", "已接管 %s 电流投票：%dmA（原值 %d）", vote_name(proto), ma, orig);
-    return 0;
-}
-
-static void vote_release(const char *reason)
-{
-    char proto[16] = "", bid[96] = "", node[MAXPATH + 32], fv[MAXPATH + 48], fa[MAXPATH + 48];
-    int orig = 0;
-    if (vote_lease_read(proto, sizeof proto, &orig, bid, sizeof bid) < 0) {
-        g_vote_on = 0;
-        unlink(g_vote_lease);
-        return;
-    }
-    if (vote_node_path(proto, node, sizeof node) == 0) {
-        snprintf(fa, sizeof fa, "%s/force_active", node);
-        snprintf(fv, sizeof fv, "%s/force_val", node);
-        if (access(fa, F_OK) == 0) {
-            int cur = -1;
-            int have = (read_int(fv, &cur) == 0);
-            write_str(fa, "0");
-            if (orig > 0 && (!have || cur != orig)) {
-                char origb[24];
-                snprintf(origb, sizeof origb, "%d", orig);
-                write_str(fv, origb);
-            }
-        }
-    }
-    unlink(g_vote_lease);
-    if (g_vote_on) {
-        log_msg("I", "vote", "已交还 %s 电流投票%s%s%s", vote_name(proto),
-                (reason && *reason) ? "（" : "", (reason && *reason) ? reason : "",
-                (reason && *reason) ? "）" : "");
-    }
-    g_vote_on = 0;
-    g_vote_proto[0] = 0;
-    g_vote_ma = 0;
-}
-
-static void vote_recover(void)
-{
-    char proto[16] = "", lbid[96] = "", cbid[96] = "";
-    int orig = 0;
-    if (vote_lease_read(proto, sizeof proto, &orig, lbid, sizeof lbid) < 0) {
-        unlink(g_vote_lease);
-        return;
-    }
-    read_boot_id(cbid, sizeof cbid);
-    if (strcmp(lbid, cbid) != 0) {
-        unlink(g_vote_lease);
-        return;
-    }
-    vote_release("清理上次残留");
-}
-
-static int vote_adjust(void)
-{
-    char node[MAXPATH + 32], fv[MAXPATH + 48];
-    if (vote_node_path(g_vote_proto, node, sizeof node) < 0) return -1;
-    snprintf(fv, sizeof fv, "%s/force_val", node);
-
-    long v = -1;
-    if (ps_num("voltage_now", &v) < 0) {
-        snprintf(g_vote_why, sizeof g_vote_why, "读不到电池电压");
-        return -1;
-    }
-    if (v > 100000) v /= 1000;
-    if (v >= 6000 && v <= 10000) v /= 2;
-    if (v < 3000 || v > 5000) {
-        snprintf(g_vote_why, sizeof g_vote_why, "电压 %ldmV 不在充电区间", v);
-        return -1;
-    }
-
-    int now = up_ticks();
-    if (now - g_vote_at < 3) return 0;
-
-    int maxv = vote_max_for(g_vote_proto);
-    int tgt = g_vote_ma;
-    if (v > g_c.vote_mv) {
-        tgt -= g_c.vote_step;
-        if (tgt < 1000) tgt = 1000;
-    } else if (v < g_c.vote_mv - 200 && tgt < maxv) {
-        tgt += g_c.vote_step;
-        if (tgt > maxv) tgt = maxv;
-    } else {
-        return 0;
-    }
-    if (tgt == g_vote_ma) return 0;
-
-    char tb[24];
-    snprintf(tb, sizeof tb, "%d", tgt);
-    if (write_str(fv, tb) < 0) {
-        snprintf(g_vote_why, sizeof g_vote_why, "写 force_val 失败");
-        return -1;
-    }
-    int rv = -1;
-    if (read_int(fv, &rv) < 0 || rv != tgt) {
-        snprintf(g_vote_why, sizeof g_vote_why, "force_val 回读不一致");
-        return -1;
-    }
-    g_vote_ma = tgt;
-    g_vote_at = now;
-    return 0;
-}
-
-static void vote_tick(void)
-{
-    if (!strcmp(g_c.vote_mode, "off")) {
-        if (access(g_vote_lease, F_OK) == 0) vote_release("开关关闭");
-        g_vote_on = 0;
-        return;
-    }
-    if (vote_unsafe()) {
-        if (access(g_vote_lease, F_OK) == 0) vote_release(g_vote_why[0] ? g_vote_why : "暂停");
-        return;
-    }
-    int bt = batt_temp_ps();
-    if (bt >= 42) {
-        if (access(g_vote_lease, F_OK) == 0) vote_release("电池到熔断线");
-        char cb[32];
-        snprintf(cb, sizeof cb, "%d\n", up_ticks() + 300);
-        write_str(g_vote_cool, cb);
-        return;
-    }
-    if (!strcmp(g_c.vote_mode, "screen") && !g_screen_on) {
-        if (access(g_vote_lease, F_OK) == 0) vote_release("息屏交还");
-        return;
-    }
-    char st[32];
-    batt_status(st, sizeof st);
-    if (strcmp(st, "Charging") != 0) {
-        if (access(g_vote_lease, F_OK) == 0) vote_release("未在充电");
-        return;
-    }
-    char proto[16] = "";
-    if (vote_proto(proto, sizeof proto) < 0) {
-        if (access(g_vote_lease, F_OK) == 0) vote_release(g_vote_why);
-        return;
-    }
-    if (vote_online(proto) < 0) {
-        if (access(g_vote_lease, F_OK) == 0) vote_release("协议已离线");
-        return;
-    }
-    if (!g_vote_on || strcmp(g_vote_proto, proto) != 0 || access(g_vote_lease, F_OK) != 0) {
-        if (access(g_vote_lease, F_OK) == 0) vote_release("协议切换");
-        if (vote_apply(proto) < 0) {
-            log_msg("W", "vote", "无法接管 %s（%s），本次开机不再尝试",
-                    vote_name(proto), g_vote_why[0] ? g_vote_why : "未知");
-            write_str(g_vote_hold, "hard\n");
-        }
-        return;
-    }
-
-    char node[MAXPATH + 32], fa[MAXPATH + 48];
-    if (vote_node_path(proto, node, sizeof node) == 0) {
-        snprintf(fa, sizeof fa, "%s/force_active", node);
-        int fa_v = -1;
-        if (read_int(fa, &fa_v) < 0 || fa_v != 1) {
-            vote_release("系统已收回");
-            write_str(g_vote_hold, "hard\n");
-            return;
-        }
-    }
-    if (vote_adjust() < 0) {
-        if (g_vote_why[0]) log_msg("W", "vote", "调节中止：%s", g_vote_why);
-        vote_release("调节失败");
-    }
-}
-
 /* ---------------------------------------------------------------- 充电快照 */
 
 /* 以前查一次充电问题，要在终端里 cat 七八个节点：usb 电压、电流上限、
@@ -2732,6 +2366,373 @@ static void chg_line(char *out, size_t n, char *sig, size_t sn)
                      st, cap < 0 ? 0 : cap / 5 * 5, bt < 0 ? 0 : bt / 2 * 2,
                      type[0] ? type : "?", g_screen_on);
         }
+    }
+}
+
+
+/* ---------------------------------------------------------------- 协议投票接管 */
+static int g_vote_on = 0;
+static char g_vote_proto[16] = "";
+static int g_vote_ma = 0;
+static int g_vote_at = 0;
+static char g_vote_why[128] = "";
+
+static void read_boot_id(char *out, size_t n)
+{
+    const char *e = getenv("SD_BOOT_ID");
+    if (e && *e) { snprintf(out, n, "%s", e); return; }
+    char p[MAXPATH], b[96] = "";
+    if (read_line(rp("/proc/sys/kernel/random/boot_id", p, sizeof p), b, sizeof b) == 0) {
+        b[strcspn(b, " \t\r\n")] = 0;
+        snprintf(out, n, "%s", b);
+    } else {
+        out[0] = 0;
+    }
+}
+
+static int vote_max_for(const char *proto)
+{
+    if (g_c.vote_max > 0) return g_c.vote_max;
+    if (!strcmp(proto, "ufcs")) return 10900;
+    if (!strcmp(proto, "pps")) return 5800;
+    return 5000;
+}
+
+static const char *vote_name(const char *proto)
+{
+    if (!strcmp(proto, "ufcs")) return "UFCS";
+    if (!strcmp(proto, "pps")) return "PPS";
+    return proto;
+}
+
+static int vote_node_path(const char *proto, char *out, size_t n)
+{
+    if (!strcmp(proto, "ufcs")) { snprintf(out, n, "%s/UFCS_CURR", g_votable); return 0; }
+    if (!strcmp(proto, "pps"))  { snprintf(out, n, "%s/PPS_CURR", g_votable); return 0; }
+    return -1;
+}
+
+static int vote_proto(char *out, size_t n)
+{
+    long tech = -1, vooc = -1;
+    char p[MAXPATH + 64];
+    if (oplus_num("charge_technology", &tech) == 0 && tech >= 1 && tech <= 13) {
+        snprintf(g_vote_why, sizeof g_vote_why, "当前协议为 VOOC(tech=%ld)", tech);
+        return -1;
+    }
+
+    const char *cands[6];
+    int ci = 0;
+    char p0[MAXPATH + 32], p1[MAXPATH + 32], p2[MAXPATH + 32], p3[MAXPATH + 32], p4[MAXPATH + 32];
+    if (g_oplus_usb[0]) {
+        snprintf(p0, sizeof p0, "%s/real_type", g_oplus_usb); cands[ci++] = p0;
+        snprintf(p1, sizeof p1, "%s/type", g_oplus_usb);      cands[ci++] = p1;
+    }
+    snprintf(p2, sizeof p2, "%s/usb/real_type", g_ps);        cands[ci++] = p2;
+    snprintf(p3, sizeof p3, "%s/usb/type", g_ps);             cands[ci++] = p3;
+    snprintf(p4, sizeof p4, "%s/battery/charge_type", g_ps);  cands[ci++] = p4;
+
+    char all[256] = "";
+    size_t ao = 0;
+    for (int i = 0; i < ci; i++) {
+        char b[64] = "";
+        if (read_line(cands[i], b, sizeof b) < 0 || !b[0]) continue;
+        b[strcspn(b, "\r\n")] = 0;
+        if (ao + strlen(b) + 2 < sizeof all) {
+            ao += (size_t)snprintf(all + ao, sizeof all - ao, "%s%s", ao ? " " : "", b);
+        }
+    }
+    if (strcasestr(all, "vooc") || strcasestr(all, "dart") || strcasestr(all, "flash")) {
+        snprintf(g_vote_why, sizeof g_vote_why, "当前协议为私有快充");
+        return -1;
+    }
+    if (oplus_num("voocchg_ing", &vooc) == 0 && vooc == 1) {
+        snprintf(g_vote_why, sizeof g_vote_why, "voocchg_ing=1");
+        return -1;
+    }
+    if (g_oplus_usb[0]) {
+        snprintf(p, sizeof p, "%s/voocchg_ing", g_oplus_usb);
+        if (path_num(p, &vooc) == 0 && vooc == 1) {
+            snprintf(g_vote_why, sizeof g_vote_why, "voocchg_ing=1");
+            return -1;
+        }
+    }
+    if (strcasestr(all, "pps"))  { snprintf(out, n, "pps");  return 0; }
+    if (strcasestr(all, "ufcs")) { snprintf(out, n, "ufcs"); return 0; }
+    snprintf(g_vote_why, sizeof g_vote_why, "当前协议不支持投票（%s）", all[0] ? all : "unknown");
+    return -1;
+}
+
+static int vote_online(const char *proto)
+{
+    char p1[MAXPATH + 48], p2[MAXPATH + 48];
+    snprintf(p1, sizeof p1, "%s/%s/item_id", g_oplus_mms, proto);
+    if (access(p1, F_OK) != 0) return 0;
+    snprintf(p2, sizeof p2, "%s/%s/data", g_oplus_mms, proto);
+    int v1 = -1, v2 = -1;
+    if (read_int(p1, &v1) < 0 || v1 != 0) return -1;
+    if (read_int(p2, &v2) < 0 || v2 != 1) return -1;
+    return 0;
+}
+
+static int vote_lease_read(char *proto, size_t pn, int *orig, char *boot, size_t bn)
+{
+    char line[160] = "";
+    if (read_line(g_vote_lease, line, sizeof line) < 0 || !line[0]) return -1;
+    char p[32] = "", o[32] = "", b[96] = "";
+    int k = sscanf(line, "%31s %31s %95s", p, o, b);
+    if (k < 2) return -1;
+    if (strcmp(p, "ufcs") && strcmp(p, "pps")) return -1;
+    for (int i = 0; o[i]; i++) if (o[i] < '0' || o[i] > '9') return -1;
+    snprintf(proto, pn, "%s", p);
+    *orig = atoi(o);
+    snprintf(boot, bn, "%s", k >= 3 ? b : "");
+    return 0;
+}
+
+static void vote_lease_write(const char *proto, int orig, const char *boot)
+{
+    char b[160];
+    snprintf(b, sizeof b, "%s %d %s\n", proto, orig, boot);
+    write_str(g_vote_lease, b);
+}
+
+static int vote_unsafe(void)
+{
+    if (access(g_vote_hold, F_OK) == 0) return 1;
+    if (access(g_vote_cool, F_OK) == 0) {
+        int until = 0;
+        if (read_int(g_vote_cool, &until) == 0 && until > 0) {
+            if (up_ticks() < until) return 1;
+        }
+        unlink(g_vote_cool);
+    }
+    return 0;
+}
+
+static int vote_apply(const char *proto)
+{
+    char node[MAXPATH + 32], fv[MAXPATH + 48], fa[MAXPATH + 48];
+    if (vote_node_path(proto, node, sizeof node) < 0) return -1;
+    snprintf(fv, sizeof fv, "%s/force_val", node);
+    snprintf(fa, sizeof fa, "%s/force_active", node);
+    if (access(fv, F_OK) != 0) {
+        snprintf(g_vote_why, sizeof g_vote_why, "节点不存在（%s）", node);
+        return -1;
+    }
+    if (access(fv, W_OK) != 0) {
+        snprintf(g_vote_why, sizeof g_vote_why, "force_val 只读");
+        return -1;
+    }
+    int orig = 0;
+    if (read_int(fv, &orig) < 0) {
+        snprintf(g_vote_why, sizeof g_vote_why, "读不到 force_val");
+        return -1;
+    }
+    if (orig < 0) orig = 0;
+
+    int ma = g_c.vote_init;
+    int maxv = vote_max_for(proto);
+    if (ma > maxv) ma = maxv;
+
+    char mab[24], origb[24];
+    snprintf(mab, sizeof mab, "%d", ma);
+    snprintf(origb, sizeof origb, "%d", orig);
+
+    if (write_str(fv, mab) < 0) {
+        snprintf(g_vote_why, sizeof g_vote_why, "写 force_val 失败");
+        return -1;
+    }
+    if (write_str(fa, "1") < 0) {
+        write_str(fv, origb);
+        snprintf(g_vote_why, sizeof g_vote_why, "force_active 不可写（内核未开放 override）");
+        return -1;
+    }
+    int rv = -1, ra = -1;
+    if (read_int(fv, &rv) < 0 || rv != ma) {
+        write_str(fa, "0");
+        write_str(fv, origb);
+        snprintf(g_vote_why, sizeof g_vote_why, "force_val 回读不一致");
+        return -1;
+    }
+    if (read_int(fa, &ra) < 0 || ra != 1) {
+        snprintf(g_vote_why, sizeof g_vote_why, "force_active 回读不是 1");
+        return -1;
+    }
+
+    char bid[96];
+    read_boot_id(bid, sizeof bid);
+    vote_lease_write(proto, orig, bid);
+    g_vote_on = 1;
+    snprintf(g_vote_proto, sizeof g_vote_proto, "%s", proto);
+    g_vote_ma = ma;
+    g_vote_at = up_ticks();
+    g_vote_why[0] = 0;
+    log_msg("I", "vote", "已接管 %s 电流投票：%dmA（原值 %d）", vote_name(proto), ma, orig);
+    return 0;
+}
+
+static void vote_release(const char *reason)
+{
+    char proto[16] = "", bid[96] = "", node[MAXPATH + 32], fv[MAXPATH + 48], fa[MAXPATH + 48];
+    int orig = 0;
+    if (vote_lease_read(proto, sizeof proto, &orig, bid, sizeof bid) < 0) {
+        g_vote_on = 0;
+        unlink(g_vote_lease);
+        return;
+    }
+    if (vote_node_path(proto, node, sizeof node) == 0) {
+        snprintf(fa, sizeof fa, "%s/force_active", node);
+        snprintf(fv, sizeof fv, "%s/force_val", node);
+        if (access(fa, F_OK) == 0) {
+            int cur = -1;
+            int have = (read_int(fv, &cur) == 0);
+            write_str(fa, "0");
+            if (orig > 0 && (!have || cur != orig)) {
+                char origb[24];
+                snprintf(origb, sizeof origb, "%d", orig);
+                write_str(fv, origb);
+            }
+        }
+    }
+    unlink(g_vote_lease);
+    if (g_vote_on) {
+        log_msg("I", "vote", "已交还 %s 电流投票%s%s%s", vote_name(proto),
+                (reason && *reason) ? "（" : "", (reason && *reason) ? reason : "",
+                (reason && *reason) ? "）" : "");
+    }
+    g_vote_on = 0;
+    g_vote_proto[0] = 0;
+    g_vote_ma = 0;
+}
+
+static void vote_recover(void)
+{
+    char proto[16] = "", lbid[96] = "", cbid[96] = "";
+    int orig = 0;
+    if (vote_lease_read(proto, sizeof proto, &orig, lbid, sizeof lbid) < 0) {
+        unlink(g_vote_lease);
+        return;
+    }
+    read_boot_id(cbid, sizeof cbid);
+    if (strcmp(lbid, cbid) != 0) {
+        unlink(g_vote_lease);
+        return;
+    }
+    vote_release("清理上次残留");
+}
+
+static int vote_adjust(void)
+{
+    char node[MAXPATH + 32], fv[MAXPATH + 48];
+    if (vote_node_path(g_vote_proto, node, sizeof node) < 0) return -1;
+    snprintf(fv, sizeof fv, "%s/force_val", node);
+
+    long v = -1;
+    if (ps_num("voltage_now", &v) < 0) {
+        snprintf(g_vote_why, sizeof g_vote_why, "读不到电池电压");
+        return -1;
+    }
+    if (v > 100000) v /= 1000;
+    if (v >= 6000 && v <= 10000) v /= 2;
+    if (v < 3000 || v > 5000) {
+        snprintf(g_vote_why, sizeof g_vote_why, "电压 %ldmV 不在充电区间", v);
+        return -1;
+    }
+
+    int now = up_ticks();
+    if (now - g_vote_at < 3) return 0;
+
+    int maxv = vote_max_for(g_vote_proto);
+    int tgt = g_vote_ma;
+    if (v > g_c.vote_mv) {
+        tgt -= g_c.vote_step;
+        if (tgt < 1000) tgt = 1000;
+    } else if (v < g_c.vote_mv - 200 && tgt < maxv) {
+        tgt += g_c.vote_step;
+        if (tgt > maxv) tgt = maxv;
+    } else {
+        return 0;
+    }
+    if (tgt == g_vote_ma) return 0;
+
+    char tb[24];
+    snprintf(tb, sizeof tb, "%d", tgt);
+    if (write_str(fv, tb) < 0) {
+        snprintf(g_vote_why, sizeof g_vote_why, "写 force_val 失败");
+        return -1;
+    }
+    int rv = -1;
+    if (read_int(fv, &rv) < 0 || rv != tgt) {
+        snprintf(g_vote_why, sizeof g_vote_why, "force_val 回读不一致");
+        return -1;
+    }
+    g_vote_ma = tgt;
+    g_vote_at = now;
+    return 0;
+}
+
+static void vote_tick(void)
+{
+    if (!strcmp(g_c.vote_mode, "off")) {
+        if (access(g_vote_lease, F_OK) == 0) vote_release("开关关闭");
+        g_vote_on = 0;
+        return;
+    }
+    if (vote_unsafe()) {
+        if (access(g_vote_lease, F_OK) == 0) vote_release(g_vote_why[0] ? g_vote_why : "暂停");
+        return;
+    }
+    int bt = batt_temp_ps();
+    if (bt >= 42) {
+        if (access(g_vote_lease, F_OK) == 0) vote_release("电池到熔断线");
+        char cb[32];
+        snprintf(cb, sizeof cb, "%d\n", up_ticks() + 300);
+        write_str(g_vote_cool, cb);
+        return;
+    }
+    if (!strcmp(g_c.vote_mode, "screen") && !g_screen_on) {
+        if (access(g_vote_lease, F_OK) == 0) vote_release("息屏交还");
+        return;
+    }
+    char st[32];
+    batt_status(st, sizeof st);
+    if (strcmp(st, "Charging") != 0) {
+        if (access(g_vote_lease, F_OK) == 0) vote_release("未在充电");
+        return;
+    }
+    char proto[16] = "";
+    if (vote_proto(proto, sizeof proto) < 0) {
+        if (access(g_vote_lease, F_OK) == 0) vote_release(g_vote_why);
+        return;
+    }
+    if (vote_online(proto) < 0) {
+        if (access(g_vote_lease, F_OK) == 0) vote_release("协议已离线");
+        return;
+    }
+    if (!g_vote_on || strcmp(g_vote_proto, proto) != 0 || access(g_vote_lease, F_OK) != 0) {
+        if (access(g_vote_lease, F_OK) == 0) vote_release("协议切换");
+        if (vote_apply(proto) < 0) {
+            log_msg("W", "vote", "无法接管 %s（%s），本次开机不再尝试",
+                    vote_name(proto), g_vote_why[0] ? g_vote_why : "未知");
+            write_str(g_vote_hold, "hard\n");
+        }
+        return;
+    }
+
+    char node[MAXPATH + 32], fa[MAXPATH + 48];
+    if (vote_node_path(proto, node, sizeof node) == 0) {
+        snprintf(fa, sizeof fa, "%s/force_active", node);
+        int fa_v = -1;
+        if (read_int(fa, &fa_v) < 0 || fa_v != 1) {
+            vote_release("系统已收回");
+            write_str(g_vote_hold, "hard\n");
+            return;
+        }
+    }
+    if (vote_adjust() < 0) {
+        if (g_vote_why[0]) log_msg("W", "vote", "调节中止：%s", g_vote_why);
+        vote_release("调节失败");
     }
 }
 
