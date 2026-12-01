@@ -845,6 +845,31 @@ sleep 7
 chk "拔电时撤销电池温区伪装" "$(val "$(z thermal_zone0)/temp")" "36000"
 daemon_stop
 
+echo "[28] 原生 vote：UFCS 接管、2S 电压闭环加票、42℃ 熔断与 Full 交还"
+setup
+state charge 30
+printf 'vote_mode=screen\n' >>"$BASE/data/state.conf"
+mkdir -p "$ROOT/proc/oplus-votable/UFCS_CURR"
+printf '3000\n' >"$ROOT/proc/oplus-votable/UFCS_CURR/force_val"
+printf '0\n'    >"$ROOT/proc/oplus-votable/UFCS_CURR/force_active"
+printf 'UFCS\n' >"$ROOT/sys/class/power_supply/usb/real_type"
+printf '14\n'   >"$ROOT/sys/class/oplus_chg/battery/charge_technology"
+printf '0\n'    >"$ROOT/sys/class/oplus_chg/battery/voocchg_ing"
+printf '7600000\n' >"$ROOT/sys/class/power_supply/battery/voltage_now"
+screen_on
+SD_BOOT_ID=BOOT-C1 daemon_start
+sleep 6
+chk "qcmon 接管 UFCS force_active=1" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "1"
+has "qcmon 记录已接管 UFCS 电流投票" "已接管 UFCS 电流投票" "$BASE/data/log.txt"
+[ -f "$BASE/data/vote.lease" ] && ok "qcmon 写租约 vote.lease" || bad "qcmon 未写 vote.lease"
+sleep 6
+chk "2S 7600mV 自动加票 >=1700" "$([ "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_val")" -ge 1700 ] && echo 1 || echo 0)" "1"
+printf 'Full\n' >"$ROOT/sys/class/power_supply/battery/status"
+sleep 6
+chk "qcmon Full 满电态撤销 force_active=0" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "0"
+chk "qcmon 撤销恢复原票值 3000" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_val")" "3000"
+daemon_stop
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

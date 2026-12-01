@@ -33,6 +33,8 @@ Quick Charge (QC) 控制入口。
   pscale <50-200>              电流校准百分比，读数偏低/偏高时微调（默认 100）
   cells <auto|1|2>             电芯数：自动判断 / 强制单芯 / 强制双芯
   unlock <on|off>              取消充电阶梯限流（写 thermal HAL 的限流节点，不按温度撤销）
+  vote [status|on|always|off]  协议电流投票接管：on=仅亮屏，always=一直（默认关）
+  vote mv|init|max|step <N>    投票参数：目标电压mV / 初始票mA / 上限mA / 步进mA
   tiers                        充电阶梯诊断：列出所有能限流的节点与当前值
   level <0-4>                  日志 0关（默认） 1事件 2详细 3逐轮 4调试；开 1/2 会先写环境头
   logs [e|w|i|d|boot|daemon|N] 查看日志
@@ -233,6 +235,16 @@ sd_do_json() {
         "$(sd_state_get hot_cutoff off)" \
         "$(sd_batt_real_v && printf '%s' "$_sd_rv" || printf 'null')" \
         "$([ "$(sd_state_get chg_unlock 0)" = 1 ] && echo true || echo false)"
+    local _vm _va _vma _vn
+    _vm=$(sd_state_get vote_mode off)
+    _va=false; _vma=0
+    if sd_vote_lease_read; then
+        _va=true
+        _vn=$(sd_vote_node "$_sd_lp" 2>/dev/null)
+        [ -n "$_vn" ] && sd_read1 "$_vn/force_val" && _vma=$_sd_rv
+    fi
+    case "$_vma" in ''|*[!0-9]*) _vma=0 ;; esac
+    printf '"vote":"%s","vote_active":%s,"vote_ma":%s,' "$_vm" "$_va" "$_vma"
     printf '"log_level":%s,"tick":%s,"mounted":%s,"daemon":%s,"daemon_age":%s,"boot_count":%s,"safety":%s,' \
         "$(sd_state_int log_level 0 0 4)" "$(sd_state_int tick 15 5 300)" \
         "$mt" "$dm" "$dage" "$bc" "$([ "$bc" -gt 3 ] && echo true || echo false)"
@@ -525,6 +537,7 @@ case "$1" in
                              echo "强制锁定已关闭，交回系统策略" ;;
                  *)          echo "用法: hzguard on|off"; exit 1 ;;
              esac ;;
+    vote)    shift; sd_vote_set "${1:-status}" "${2:-}" ;;
     power)   sd_power_json ;;
     chg)     if sd_use_c; then
                  "$MODDIR/bin/qcmon" chg 2>/dev/null || sd_chg_line

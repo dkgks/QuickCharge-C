@@ -81,6 +81,7 @@ _sd_emit() {
     return 0
 }
 
+
 # 充电快照在 2 级是 S（现场），1 级降成 I。用户默认就是 1 级，把「插电/停充/
 # 每 10 分钟」锁在 2 级，等于每份功率反馈的日志里都没有功率 —— 3.1.13 的 PLG110
 # 那份日志 [chg] 计 0 条，连「在不在充」都判不了，就是这么来的。
@@ -195,11 +196,13 @@ qc_phase_fresh() {
     return 0
 }
 
+
 sd_log_reset() {
     rm -f "$SD_LOG" "$SD_OLD" 2>/dev/null
     printf 'up=%s boot=%s\n' "$(qc_up)" "$(qc_boot_id)" >"$SD_LOG_UP" 2>/dev/null
     return 0
 }
+
 
 sd_log_is_current() {
     [ -f "$SD_LOG" ] || return 0
@@ -235,6 +238,7 @@ sd_set_log() {
     return 0
 }
 
+
 sd_session() {
     [ "${_sd_lv:-0}" -ge 1 ] || return 0
     local tag="$1"
@@ -244,6 +248,7 @@ sd_session() {
     [ "$#" -gt 0 ] && printf '  %s\n' "$*" 2>/dev/null >>"$SD_LOG"
     return 0
 }
+
 
 sd_dump_env() {
     local dev rom kver zones emul sentinel stype stemp _e _sh _emul_n _emul_head
@@ -366,6 +371,7 @@ sd_dump_env() {
     fi
     return 0
 }
+
 
 sd_check() {
     local n=0 ok=0 emul="" sh="" cfg=0 cur="" cells=1 why="" grade="" note=""
@@ -491,6 +497,7 @@ sd_check() {
     esac
     return 0
 }
+
 
 sd_probe() {
     local z t v n=0 ok=0 p line pid s up r lim zn out md em a why zv pd
@@ -646,6 +653,11 @@ _st_hz_hard=""
 _st_hz_prev_mcfr=""
 _st_power_scale=""
 _st_batt_spoof=""
+_st_vote_mode=""
+_st_vote_mv=""
+_st_vote_init=""
+_st_vote_max=""
+_st_vote_step=""
 
 sd_state_load() {
     _sd_st_loaded=1
@@ -654,6 +666,7 @@ sd_state_load() {
     _st_log_level=""; _st_tick=""; _st_defrev=""
     _st_hz=""; _st_hz_prev_peak=""; _st_hz_prev_min=""; _st_hz_hard=""; _st_hz_prev_mcfr=""; _st_power_scale=""
     _st_cells_mode=""; _st_batt_spoof=""; _st_hot_cutoff=""
+    _st_vote_mode=""; _st_vote_mv=""; _st_vote_init=""; _st_vote_max=""; _st_vote_step=""
     [ -f "$SD_STATE" ] || { _st_log_level=1; _sd_lv=1; return 0; }
     local k v
     while IFS='=' read -r k v; do
@@ -666,6 +679,7 @@ sd_state_load() {
     case "$_st_log_level" in 0|1|2|3|4) _sd_lv=$_st_log_level ;; *) _st_log_level=1; _sd_lv=1 ;; esac
     return 0
 }
+
 
 sd_state_get() {
     [ "$_sd_st_loaded" = 1 ] || sd_state_load
@@ -692,6 +706,11 @@ sd_state_get() {
         shell_temp_manual) printf '%s' "${_st_shell_temp_manual:-${2:-0}}" ;;
         overrides_off)  printf '%s' "${_st_overrides_off:-${2:-0}}" ;;
         overrides_manual) printf '%s' "${_st_overrides_manual:-${2:-0}}" ;;
+        vote_mode)      printf '%s' "${_st_vote_mode:-${2:-off}}" ;;
+        vote_mv)        printf '%s' "${_st_vote_mv:-${2:-4400}}" ;;
+        vote_init)      printf '%s' "${_st_vote_init:-${2:-1500}}" ;;
+        vote_max)       printf '%s' "${_st_vote_max:-${2:-0}}" ;;
+        vote_step)      printf '%s' "${_st_vote_step:-${2:-200}}" ;;
         *)              printf '%s' "${2:-}" ;;
     esac
 }
@@ -731,6 +750,7 @@ sd_state_set() {
     return 0
 }
 
+
 sd_state_int() {
     local v
     v=$(sd_state_get "$1" "$2")
@@ -768,6 +788,7 @@ sd_hb_age() {
     [ "$_sd_rv" -ge 0 ] || return 1
     return 0
 }
+
 
 sd_pid_is_daemon() {
     local pid="$1"
@@ -815,6 +836,7 @@ sd_stale_clean() {
     return 0
 }
 
+
 # 守护跑的是不是磁盘上这份代码。
 # 3.1.14 的 PLG110 现场：装的 3.1.14、跑的是 3.1.11 —— 覆盖文件不会动已经起来的
 # 进程，boot 段看到「cmdline 里有 service.sh」就跳过，于是 3.1.13/3.1.14 的修复
@@ -843,6 +865,7 @@ sd_daemon_ver_chk() {
     rm -f "$SD_RUN/daemon.pid" "$SD_RUN/daemon.ver" "$SD_RUN/hb" 2>/dev/null
     return 0
 }
+
 
 sd_launch_alive() {
     local p
@@ -922,6 +945,7 @@ sd_telemetry_sample() {
     return 0
 }
 
+
 sd_telemetry_read() {
     local up real lim zone out mode emul
     read -r up real lim zone out mode emul 2>/dev/null <"$SD_RUN/sensor" || return 1
@@ -940,12 +964,14 @@ sd_telemetry_read() {
     return 0
 }
 
+
 sd_daemon_kick() {
     local pid
     pid=$(sd_daemon_pid 2>/dev/null) || return 0
     kill -USR1 "$pid" 2>/dev/null
     return 0
 }
+
 
 # ---------------------------------------------------------------
 # 模块状态：WebUI 顶部那块牌子。三态
@@ -958,6 +984,7 @@ sd_boot_mark() {
     printf 'up=%s boot=%s ts=%s\n' "$(qc_up)" "$(qc_boot_id)" "$(sd_boot_ts)" >"$SD_DATA/.boot_id" 2>/dev/null
     return 0
 }
+
 
 # 本次开机的 post-fs-data 跑过没有：优先比内核 boot_id，缺失时再按 phase up/开机时刻比。
 sd_boot_seen() {
@@ -1032,6 +1059,7 @@ sd_module_state() {
     return 0
 }
 
+
 sd_valid_temp() {
     case "$1" in ''|*[!0-9]*) return 1 ;; esac
     [ "$1" -ge 20 ] && [ "$1" -le 100 ]
@@ -1050,6 +1078,7 @@ sd_wait_boot() {
     return 0
 }
 
+
 _sd_ps_nodes="battery mtk-battery mtk-gauge bms"
 
 sd_ps_attr_v() {
@@ -1067,6 +1096,7 @@ sd_batt_status_v() {
     sd_ps_attr_v status || _sd_rv=Unknown
     return 0
 }
+
 
 sd_batt_status() { sd_batt_status_v; printf '%s' "$_sd_rv"; }
 
@@ -1090,6 +1120,7 @@ sd_read1() {
     return 0
 }
 
+
 sd_temp_norm() {
     local v="$1"
     case "$v" in *.*) v=${v%%.*} ;; esac
@@ -1103,11 +1134,13 @@ sd_temp_norm() {
     return 0
 }
 
+
 _sd_batt_temp_norm() {
     sd_temp_norm "$1" || return 1
     [ "$_sd_rv" -ge 10 ] && [ "$_sd_rv" -le 120 ] || return 1
     return 0
 }
+
 
 SD_BATT_TEMP_NODES="${SD_PS}/battery/temp ${SD_PS}/mtk-battery/temp ${SD_PS}/mtk-gauge/temp ${SD_PS}/bms/temp"
 SD_BATT_UEVENT_NODES="${SD_PS}/battery/uevent ${SD_PS}/mtk-gauge/uevent ${SD_PS}/bms/uevent"
@@ -1155,6 +1188,7 @@ sd_plat_resolve() {
     return 0
 }
 
+
 _sd_plat_probe() {
     # 认出 mtk/qcom 就定死；other 多半是启动早期 getprop 还没就绪，不缓存，
     # 按 300s 时间窗（及 400 次保护上限）重试，避免 1 个 tick 内被耗尽。
@@ -1197,6 +1231,7 @@ _sd_plat_probe() {
     [ -n "$_sd_plat_why" ] || _sd_plat_why="未知"
     return 0
 }
+
 
 sd_plat_text() {
     sd_plat_resolve
@@ -1260,7 +1295,7 @@ sd_proto_resolve() {
 
     # 2) 类型串里的私有协议字样同样是硬证据，能压过 tech=14（降档时 type 还留着旧值）。
     #    三个节点全部读出来一起匹配：real_type 常是 Unknown，只取第一个会把 type 丢掉。
-    for p in "$SD_PS/usb/real_type" "$SD_PS/usb/type" "$SD_PS/battery/charge_type"; do
+    for p in "$SD_OPLUS_USB/real_type" "$SD_OPLUS_USB/type" "$SD_PS/usb/real_type" "$SD_PS/usb/type" "$SD_PS/battery/charge_type"; do
         [ -e "$p" ] || continue
         sd_read1 "$p" || continue
         [ -n "$_sd_rv" ] || continue
@@ -1322,6 +1357,7 @@ sd_proto_resolve() {
     return 0
 }
 
+
 sd_proto_text() {
     sd_proto_resolve
     case "$_sd_proto" in
@@ -1376,6 +1412,7 @@ sd_zone_class() {
     return 0
 }
 
+
 sd_zone_is_core() { sd_zone_class "$1"; [ "$_sd_zc" = core ]; }
 
 sd_zone_is_shell() { sd_zone_class "$1"; [ "$_sd_zc" = shell ]; }
@@ -1423,6 +1460,7 @@ _sd_spoof_fallback_ok() {
     sd_zone_is_hot_load "$1" && return 1
     return 0
 }
+
 
 sd_zones_report() {
     local e z t c=0 n=0 cls mark sname
@@ -1538,6 +1576,7 @@ sd_read_real() {
     return 0
 }
 
+
 _sd_rv=""
 _sd_sent_type=""
 
@@ -1588,6 +1627,7 @@ sd_pick_batt_zone_v() {
     _sd_rv=$best
     return 0
 }
+
 
 sd_pick_sentinel_v() {
     local e z t pass
@@ -1646,6 +1686,7 @@ sd_zone_temp_unit() {
     return 0
 }
 
+
 sd_spoof_dir() {
     local d
     if [ -n "$SD_SPOOF_DIR" ]; then
@@ -1683,6 +1724,7 @@ sd_spoof_unlink() {
     [ -n "$SD_SPOOF_DIR" ] && rmdir "$SD_SPOOF_DIR" 2>/dev/null
     return 0
 }
+
 
 sd_spoof_apply() {
     local scope="$1" celsius="$2" sentinel ms e z t n=0 fail=0 spd tf
@@ -1865,6 +1907,7 @@ sd_shell_scan() {
     return 0
 }
 
+
 sd_shell_reads() {
     local e z t v n=0 sum=0 mx="" raw=""
     sd_shell_scan
@@ -1917,6 +1960,7 @@ sd_shell_fmt_detect() {
     return 0
 }
 
+
 sd_shell_proc_write() {
     local ms="$1" i=0
     [ -e "$SD_SHELL_TEMP" ] || return 1
@@ -1956,6 +2000,7 @@ sd_shell_state_put() {
     return 0
 }
 
+
 sd_shell_state_get() {
     local f="$SD_RUN/shell.state" k v
     _sd_sh_st_ok=""; _sd_sh_st_why=""; _sd_sh_st_fmt=""; _sd_sh_st_max=""
@@ -1971,6 +2016,7 @@ sd_shell_state_get() {
     done
     return 0
 }
+
 
 sd_shell_bind() {
     local celsius="$1" ms e z tf spd n=0
@@ -2001,6 +2047,7 @@ sd_shell_unbind() {
     done
     return 0
 }
+
 
 sd_shell_apply() {
     local celsius="$1" ms e z n=0 ps=0 wz=0 ok=0
@@ -2092,6 +2139,7 @@ sd_shell_apply() {
     return 0
 }
 
+
 sd_shell_emul() {
     local rc
     sd_shell_apply "$1"; rc=$?
@@ -2122,6 +2170,7 @@ sd_spoof_batt_off() {
     [ "$n" -gt 0 ] && sd_dbg thermal "撤销电池温区伪装 $n 个"
     return 0
 }
+
 
 sd_charge_batt_spoof() {
     local want real tgt
@@ -2169,6 +2218,7 @@ sd_charge_batt_spoof() {
     return 0
 }
 
+
 sd_batt_sp_guard() {
     local want
     want=$(sd_state_get batt_spoof off)
@@ -2198,6 +2248,7 @@ sd_batt_sp_guard() {
     return 0
 }
 
+
 _sd_hot_cut=0
 
 sd_hot_cutoff_chk() {
@@ -2217,6 +2268,7 @@ sd_hot_cutoff_chk() {
             _sd_hot_cut=1
             sd_shell_emul 0
             sd_scr_release
+            sd_vote_release "高温保护"
             sd_unlock_restore
             sd_spoof_batt_off
             [ -n "${_st_core_temp:-}" ] && [ "$_st_core_temp" != off ] && sd_spoof_clear_scope core
@@ -2236,6 +2288,7 @@ sd_hot_cutoff_chk() {
     _sd_last_out=0
     return 0
 }
+
 
 sd_spoof_request() {
     [ -d "$SD_RUN" ] || mkdir -p "$SD_RUN" 2>/dev/null
@@ -2268,6 +2321,7 @@ sd_spoof_pending() {
     fi
     return 0
 }
+
 
 # /my_stock 与 /my_product 是 ColorOS 14+ 新起的配置分区，OPPO 把一半温控表
 # 挪到了这里。以前只扫 vendor/odm，这些表从未被改写，高温保护照旧生效。
@@ -2346,6 +2400,7 @@ sd_verify_xml() {
     return 0
 }
 
+
 sd_verify_json() {
     local a b
     [ -s "$2" ] || return 1
@@ -2354,6 +2409,7 @@ sd_verify_json() {
     [ "$a" = "$b" ] || { sd_warn override "校验失败(括号数 $a → $b): $2"; return 1; }
     return 0
 }
+
 
 sd_xf_hightemp() {
     sed -e 's/\([A-Za-z_]\{1,\}="\)true\("\)/\1false\2/g' -e 's/>true</>false</g' "$1" 2>/dev/null >"$2"
@@ -2475,6 +2531,7 @@ sd_transform() {
     return 0
 }
 
+
 sd_fingerprint() {
     local vc off bs
     # 规范键名是 versionCode（Magisk/KernelSU 都按这个读），旧版曾写成全小写，
@@ -2510,6 +2567,7 @@ sd_override_selftest() {
         done
     return 0
 }
+
 
 sd_ovr_file_count() {
     local n
@@ -2673,6 +2731,7 @@ sd_nm_health() {
     return 0
 }
 
+
 sd_nm_meta_rescan() {
     local cur="$SD_RUN/nm.meta.new" rel
     : >"$cur" 2>/dev/null || return 1
@@ -2689,6 +2748,7 @@ sd_nm_meta_rescan() {
     fi
     return 0
 }
+
 
 sd_nm_needs_inject() {
     sd_nm_active || return 1
@@ -2755,6 +2815,7 @@ sd_nm_mirror() {
     cp -f "$cur" "$SD_NM_LIST" 2>/dev/null
     return 0
 }
+
 
 sd_nm_reload() {
     local lock="$SD_RUN/nm.lock" lt=0 rc
@@ -2836,6 +2897,7 @@ sd_nm_purge() {
     return 0
 }
 
+
 sd_nm_adopt() {
     local f rel n=0
     [ -d "$SD_NM_ROOT" ] || return 1
@@ -2856,6 +2918,7 @@ sd_nm_adopt() {
     return 0
 }
 
+
 sd_ovr_rebuild_guard() {
     local now last=0
     now=${SD_MW_UP:-$(qc_up)}
@@ -2865,6 +2928,7 @@ sd_ovr_rebuild_guard() {
     printf '%s\n' "$now" >"$SD_RUN/ovr.try" 2>/dev/null
     return 0
 }
+
 
 sd_mount_mode() {
     if sd_nm_active; then
@@ -3115,6 +3179,7 @@ sd_mount_watch() {
     return 0
 }
 
+
 # 扫 /proc/self/mountinfo，把挂载源（root 字段）落在本模块目录下的挂载点全卸掉。
 # 只靠 mounts.list 与 files/ 会漏：files/ 被清空之后两边都对不上，上一版留下的
 # bind mount 就一直挂着；源被删后它变成 stat 不到的断链挂载点，umount 按路径
@@ -3137,6 +3202,7 @@ sd_umount_module_mounts() {
     done
     return 0
 }
+
 
 sd_umount_overrides() {
     local p left n mp purge="${1:-}"
@@ -3180,6 +3246,7 @@ sd_umount_overrides() {
     return 0
 }
 
+
 # 启动瞬间 sysfs 常常还没就绪，这时探测结果是 0，几秒后就变成 8。
 # 只在启动时打一次的话，日志里只剩那个 0，看日志的人会当成「永久没节点」
 # —— 3.1.12 的根因报告据此写了一条并不存在的 P2。数量变了就补一条。
@@ -3204,6 +3271,7 @@ sd_curr_nodes() {
     done
     return 0
 }
+
 
 
 _sd_bl_nodes=""
@@ -3274,6 +3342,7 @@ sd_screen_tick() {
     fi
     return 0
 }
+
 
 
 # ---------------------------------------------------------------- 亮屏快充
@@ -3371,6 +3440,7 @@ sd_scr_read_ma() {
     return 0
 }
 
+
 sd_scr_learn() {
     local min_ma="${1:-500}" v old=0 nprev=""
     sd_scr_fcc_node || return 1
@@ -3392,6 +3462,7 @@ sd_scr_learn() {
     [ "$v" -gt "$old" ] && printf '%s\n' "$v" >"$SD_FCC_NORM" 2>/dev/null
     return 0
 }
+
 
 # 目标电流：正常值，按真实电池温度打折；≥42℃ 直接不接管
 sd_scr_target() {
@@ -3469,6 +3540,7 @@ sd_scr_apply() {
     return 0
 }
 
+
 # 接管状态要跨进程可判：守护、action.sh、卸载脚本各自起进程，
 # 只靠 _sd_scr_on 会让"关开关"这一下落在新进程里判成没接管过。
 sd_scr_active() { [ "$_sd_scr_on" = 1 ] || [ -f "$SD_SCR_ORIG" ]; }
@@ -3501,6 +3573,7 @@ sd_scr_release() {
     rm -f "$SD_SCR_WAY" 2>/dev/null
     return 0
 }
+
 
 sd_scr_state() {
     [ "$(sd_state_get temp_mode off)" = off ] && { printf 'disabled'; return 0; }
@@ -3601,6 +3674,7 @@ sd_scr_tick() {
 }
 
 
+
 _sd_curr_nodes=""
 _sd_curr_plat=""      # 建表时的平台判定；other/空 说明这张表可能是早产的
 
@@ -3663,6 +3737,7 @@ $_sd_curr_nodes"
     fi
     return 0
 }
+
 
 sd_curr_report() {
     _sd_curr_prepare
@@ -3751,6 +3826,7 @@ sd_pwr_cause() {
     return 0
 }
 
+
 sd_pwr_brief() {
     local cool="${1:-?}" br="${_sd_batt_sp_real:-}" bs="off"
     if [ -z "$br" ] && sd_batt_real_v; then br=$_sd_rv; fi
@@ -3809,6 +3885,361 @@ sd_cool_tick() {
     return 0
 }
 
+# ---------------------------------------------------------------- 协议投票接管
+# UFCS / PPS 下卡住亮屏功率的通常是 /proc/oplus-votable/{UFCS,PPS}_CURR：
+# 写 force_val + force_active=1 直接覆盖 MIN 仲裁，不触动会触发重协商的 cool_down；
+# 仅按电芯电压闭环调节，并严格做 42℃ 熔断、Full/退出撤销与系统收回让渡。
+SD_VOTE_LEASE="$SD_DATA/vote.lease"
+SD_VOTE_HOLD="$SD_RUN/vote.hold"
+SD_VOTE_COOL="$SD_RUN/vote.cool"
+SD_OPLUS_MMS="${SD_OPLUS_MMS:-/sys/class/oplus_mms}"
+
+_sd_vote_on=0
+_sd_vote_proto=""
+_sd_vote_ma=0
+_sd_vote_at=0
+_sd_vote_why=""
+
+sd_vote_mv()   { sd_state_int vote_mv 4400 3800 4560; }
+sd_vote_init() { sd_state_int vote_init 1500 500 10000; }
+sd_vote_step() { sd_state_int vote_step 200 50 1000; }
+
+sd_vote_max() {
+    local v def
+    case "$1" in
+        ufcs) def=10900 ;;
+        pps)  def=5800 ;;
+        *)    def=5000 ;;
+    esac
+    v=$(sd_state_int vote_max 0 0 13500)
+    [ "$v" -gt 0 ] && { printf '%s' "$v"; return 0; }
+    printf '%s' "$def"
+}
+
+sd_vote_name() {
+    case "$1" in
+        ufcs) printf 'UFCS' ;;
+        pps)  printf 'PPS' ;;
+        *)    printf '%s' "$1" ;;
+    esac
+}
+
+sd_vote_node() {
+    case "$1" in
+        ufcs) printf '%s/UFCS_CURR' "$SD_VOTABLE" ;;
+        pps)  printf '%s/PPS_CURR' "$SD_VOTABLE" ;;
+        *)    return 1 ;;
+    esac
+}
+
+sd_vote_proto_v() {
+    _sd_proto=""
+    sd_proto_resolve
+    case "$_sd_proto" in
+        ufcs|pps) _sd_rv=$_sd_proto; return 0 ;;
+    esac
+    _sd_vote_why="当前协议是 $(sd_proto_text)"
+    return 1
+}
+
+sd_vote_proto() {
+    sd_vote_proto_v || return 1
+    printf '%s' "$_sd_rv"
+}
+
+sd_vote_online() {
+    local p="$1"
+    [ -e "$SD_OPLUS_MMS/$p/item_id" ] || return 0
+    sd_read1 "$SD_OPLUS_MMS/$p/item_id" && [ "$_sd_rv" = 0 ] || return 1
+    sd_read1 "$SD_OPLUS_MMS/$p/data" && [ "$_sd_rv" = 1 ] || return 1
+    return 0
+}
+
+sd_vote_lease_write() {
+    printf '%s %s %s\n' "$1" "$2" "$3" >"$SD_VOTE_LEASE" 2>/dev/null
+}
+
+sd_vote_lease_read() {
+    [ -f "$SD_VOTE_LEASE" ] || return 1
+    read -r _sd_lp _sd_lo _sd_lb 2>/dev/null <"$SD_VOTE_LEASE" || return 1
+    case "$_sd_lp" in ufcs|pps) ;; *) return 1 ;; esac
+    case "$_sd_lo" in ''|*[!0-9]*) return 1 ;; esac
+    return 0
+}
+
+sd_vote_unsafe() {
+    local n
+    if [ -f "$SD_VOTE_HOLD" ]; then
+        return 0
+    fi
+    if [ -f "$SD_VOTE_COOL" ]; then
+        read -r n 2>/dev/null <"$SD_VOTE_COOL"
+        case "$n" in ''|*[!0-9]*) rm -f "$SD_VOTE_COOL" 2>/dev/null; return 1 ;; esac
+        [ "$(qc_up)" -lt "$n" ] && return 0
+        rm -f "$SD_VOTE_COOL" 2>/dev/null
+    fi
+    return 1
+}
+
+sd_vote_apply() {
+    local proto node orig ma
+    proto=$1
+    node=$(sd_vote_node "$proto") || return 1
+    [ -e "$node/force_val" ] || { _sd_vote_why="节点不存在（$node）"; return 1; }
+    [ -w "$node/force_val" ] || { _sd_vote_why="force_val 只读"; return 1; }
+
+    sd_read1 "$node/force_val" || { _sd_vote_why="读不到 force_val"; return 1; }
+    orig=$_sd_rv
+    case "$orig" in ''|*[!0-9]*) orig=0 ;; esac
+
+    ma=$(sd_vote_init)
+    [ "$ma" -le "$(sd_vote_max "$proto")" ] || ma=$(sd_vote_max "$proto")
+
+    printf '%s' "$ma" >"$node/force_val" 2>/dev/null || { _sd_vote_why="写 force_val 失败"; return 1; }
+    if ! printf '1' >"$node/force_active" 2>/dev/null; then
+        printf '%s' "$orig" >"$node/force_val" 2>/dev/null
+        _sd_vote_why="force_active 不可写（内核未开放 override）"
+        return 1
+    fi
+    sd_read1 "$node/force_val" && [ "$_sd_rv" = "$ma" ] || {
+        printf '0' >"$node/force_active" 2>/dev/null
+        printf '%s' "$orig" >"$node/force_val" 2>/dev/null
+        _sd_vote_why="force_val 回读不一致"
+        return 1
+    }
+    sd_read1 "$node/force_active" && [ "$_sd_rv" = 1 ] || {
+        _sd_vote_why="force_active 回读不是 1"
+        return 1
+    }
+
+    sd_vote_lease_write "$proto" "$orig" "$(qc_boot_id)"
+    _sd_vote_on=1
+    _sd_vote_proto=$proto
+    _sd_vote_ma=$ma
+    _sd_vote_at=$(qc_up)
+    _sd_vote_why=""
+    sd_info vote "已接管 $(sd_vote_name "$proto") 电流投票：${ma}mA（原值 ${orig}）"
+    return 0
+}
+
+# 必须先写 force_active=0 再还原 force_val
+sd_vote_release() {
+    local reason="${1:-}" proto orig node cur
+    if ! sd_vote_lease_read; then
+        _sd_vote_on=0
+        rm -f "$SD_VOTE_LEASE" 2>/dev/null
+        return 0
+    fi
+    proto=$_sd_lp; orig=$_sd_lo
+    node=$(sd_vote_node "$proto" 2>/dev/null)
+    if [ -n "$node" ] && [ -e "$node/force_active" ]; then
+        cur=""
+        sd_read1 "$node/force_val" && cur=$_sd_rv
+        printf '0' >"$node/force_active" 2>/dev/null
+        if [ "$orig" -gt 0 ] && { [ -z "$cur" ] || [ "$cur" != "$orig" ]; }; then
+            printf '%s' "$orig" >"$node/force_val" 2>/dev/null
+        fi
+    fi
+    rm -f "$SD_VOTE_LEASE" 2>/dev/null
+    if [ "$_sd_vote_on" = 1 ]; then
+        sd_info vote "已交还 $(sd_vote_name "$proto") 电流投票${reason:+（$reason）}"
+    fi
+    _sd_vote_on=0
+    _sd_vote_proto=""
+    _sd_vote_ma=0
+    return 0
+}
+
+sd_vote_recover() {
+    sd_vote_lease_read || { rm -f "$SD_VOTE_LEASE" 2>/dev/null; return 0; }
+    if [ "$_sd_lb" != "$(qc_boot_id)" ]; then
+        rm -f "$SD_VOTE_LEASE" 2>/dev/null
+        return 0
+    fi
+    sd_vote_release "清理上次残留"
+    return 0
+}
+
+sd_vote_adjust() {
+    local proto node mv now v max step tgt
+    proto=$_sd_vote_proto
+    node=$(sd_vote_node "$proto") || return 1
+    mv=$(sd_vote_mv); max=$(sd_vote_max "$proto"); step=$(sd_vote_step)
+
+    sd_read1 "$SD_PS/battery/voltage_now" || { _sd_vote_why="读不到电池电压"; return 1; }
+    v=$_sd_rv
+    case "$v" in ''|*[!0-9]*) _sd_vote_why="电压读数异常"; return 1 ;; esac
+    [ "$v" -gt 100000 ] && v=$((v / 1000))
+    [ "$v" -ge 6000 ] && [ "$v" -le 10000 ] && v=$((v / 2))
+    [ "$v" -ge 3000 ] && [ "$v" -le 5000 ] || { _sd_vote_why="电压 ${v}mV 不在充电区间"; return 1; }
+
+    now=$(qc_up)
+    [ $((now - _sd_vote_at)) -ge 3 ] || return 0
+
+    tgt=$_sd_vote_ma
+    if [ "$v" -gt "$mv" ]; then
+        tgt=$((tgt - step))
+        [ "$tgt" -ge 1000 ] || tgt=1000
+    elif [ "$v" -lt $((mv - 200)) ] && [ "$tgt" -lt "$max" ]; then
+        tgt=$((tgt + step))
+        [ "$tgt" -le "$max" ] || tgt=$max
+    else
+        return 0
+    fi
+    [ "$tgt" != "$_sd_vote_ma" ] || return 0
+
+    printf '%s' "$tgt" >"$node/force_val" 2>/dev/null || {
+        _sd_vote_why="写 force_val 失败"
+        return 1
+    }
+    sd_read1 "$node/force_val" && [ "$_sd_rv" = "$tgt" ] || {
+        _sd_vote_why="force_val 回读不一致"
+        return 1
+    }
+    _sd_vote_ma=$tgt
+    _sd_vote_at=$now
+    return 0
+}
+
+sd_vote_tick() {
+    local mode proto
+
+    mode=$(sd_state_get vote_mode off)
+    if [ "$mode" = off ]; then
+        [ -f "$SD_VOTE_LEASE" ] && sd_vote_release "开关关闭"
+        _sd_vote_on=0
+        return 0
+    fi
+
+    if sd_vote_unsafe; then
+        [ -f "$SD_VOTE_LEASE" ] && sd_vote_release "$_sd_vote_why"
+        return 0
+    fi
+
+    if sd_batt_real_v && [ "$_sd_rv" -ge 42 ]; then
+        [ -f "$SD_VOTE_LEASE" ] && sd_vote_release "电池 ${_sd_rv}℃ 到熔断线"
+        mkdir -p "$SD_RUN" 2>/dev/null
+        printf '%s\n' "$(( $(qc_up) + 300 ))" >"$SD_VOTE_COOL" 2>/dev/null
+        return 0
+    fi
+
+    if [ "$mode" = screen ] && [ "$_sd_screen_on" != 1 ]; then
+        [ -f "$SD_VOTE_LEASE" ] && sd_vote_release "息屏交还"
+        return 0
+    fi
+
+    sd_batt_status_v
+    case "$_sd_rv" in Charging) ;; *)
+        [ -f "$SD_VOTE_LEASE" ] && sd_vote_release "未在充电"
+        return 0 ;;
+    esac
+
+    if ! sd_vote_proto_v; then
+        [ -f "$SD_VOTE_LEASE" ] && sd_vote_release "$_sd_vote_why"
+        return 0
+    fi
+    proto=$_sd_rv
+
+    sd_vote_online "$proto" || {
+        [ -f "$SD_VOTE_LEASE" ] && sd_vote_release "协议已离线"
+        return 0
+    }
+
+    if [ "$_sd_vote_on" != 1 ] || [ "$_sd_vote_proto" != "$proto" ] || [ ! -f "$SD_VOTE_LEASE" ]; then
+        [ -f "$SD_VOTE_LEASE" ] && sd_vote_release "协议切换"
+        if ! sd_vote_apply "$proto"; then
+            sd_warn vote "无法接管 $(sd_vote_name "$proto")（${_sd_vote_why:-未知}），本次开机不再尝试"
+            mkdir -p "$SD_RUN" 2>/dev/null
+            printf 'hard\n' >"$SD_VOTE_HOLD" 2>/dev/null
+        fi
+        return 0
+    fi
+
+    sd_read1 "$(sd_vote_node "$proto")/force_active" || _sd_rv=""
+    if [ "$_sd_rv" != 1 ]; then
+        sd_vote_release "系统已收回"
+        mkdir -p "$SD_RUN" 2>/dev/null
+        printf 'hard\n' >"$SD_VOTE_HOLD" 2>/dev/null
+        return 0
+    fi
+
+    if ! sd_vote_adjust; then
+        [ -n "$_sd_vote_why" ] && sd_warn vote "调节中止：$_sd_vote_why"
+        sd_vote_release "调节失败"
+        return 0
+    fi
+    return 0
+}
+
+sd_vote_status() {
+    local mode proto node ma act v
+    mode=$(sd_state_get vote_mode off)
+    printf 'VOTE_MODE=%s;' "$mode"
+    if sd_vote_lease_read; then
+        ma=""; act=""
+        node=$(sd_vote_node "$_sd_lp" 2>/dev/null)
+        sd_read1 "$node/force_val" && ma=$_sd_rv
+        sd_read1 "$node/force_active" && act=$_sd_rv
+        printf 'VOTE_ACTIVE=YES;VOTE_PROTO=%s;VOTE_CURRENT_MA=%s;VOTE_FORCE_ACTIVE=%s;VOTE_ORIG_MA=%s;' \
+            "$_sd_lp" "${ma:-?}" "${act:-?}" "$_sd_lo"
+    else
+        printf 'VOTE_ACTIVE=NO;VOTE_PROTO=NONE;VOTE_CURRENT_MA=0;VOTE_FORCE_ACTIVE=0;VOTE_ORIG_MA=0;'
+    fi
+    proto=$(sd_vote_proto 2>/dev/null) || proto=NONE
+    v=""; sd_read1 "$SD_PS/battery/voltage_now" && v=$_sd_rv
+    [ -n "$v" ] && [ "$v" -gt 100000 ] 2>/dev/null && v=$((v / 1000))
+    [ -n "$v" ] && [ "$v" -ge 6000 ] 2>/dev/null && [ "$v" -le 10000 ] && v=$((v / 2))
+    printf 'VOTE_TARGET_MV=%s;VOTE_BATT_MV=%s\n' "$(sd_vote_mv)" "${v:-?}"
+}
+
+sd_vote_set() {
+    local a="${1:-status}" b="${2:-}"
+    case "$a" in
+        status|'')
+            sd_vote_status | tr ';' '\n' | sed '/^$/d'
+            return 0 ;;
+        on|screen)
+            sd_state_set vote_mode screen
+            rm -f "$SD_VOTE_HOLD" "$SD_VOTE_COOL" 2>/dev/null
+            sd_info cmd "协议投票接管 → 仅亮屏"
+            echo "已开启：仅在亮屏且 UFCS/PPS 在线时接管电流投票"
+            sd_vote_release "重新接管"
+            sd_daemon_kick
+            return 0 ;;
+        always)
+            sd_state_set vote_mode always
+            rm -f "$SD_VOTE_HOLD" "$SD_VOTE_COOL" 2>/dev/null
+            sd_info cmd "协议投票接管 → 一直"
+            echo "已开启：充电期间一直接管（含息屏）"
+            sd_vote_release "重新接管"
+            sd_daemon_kick
+            return 0 ;;
+        off)
+            sd_vote_release "手动关闭"
+            sd_state_set vote_mode off
+            sd_info cmd "协议投票接管 → 关闭"
+            echo "已关闭，投票节点已交还系统"
+            return 0 ;;
+        mv|init|max|step)
+            case "$b" in ''|*[!0-9]*) echo "用法: vote $a <数字>"; return 1 ;; esac
+            case "$a" in
+                mv)   [ "$b" -ge 3800 ] && [ "$b" -le 4560 ] || { echo "目标电压 3800~4560 mV"; return 1; } ;;
+                init) [ "$b" -ge 500 ] && [ "$b" -le 10000 ] || { echo "初始票值 500~10000 mA"; return 1; } ;;
+                max)  [ "$b" -ge 0 ] && [ "$b" -le 13500 ] || { echo "上限 0~13500 mA（0=按协议默认）"; return 1; } ;;
+                step) [ "$b" -ge 50 ] && [ "$b" -le 1000 ] || { echo "步进 50~1000 mA"; return 1; } ;;
+            esac
+            sd_state_set "vote_$a" "$b"
+            sd_info cmd "投票参数 vote_$a=$b"
+            echo "vote_$a = $b"
+            sd_daemon_kick
+            return 0 ;;
+        *)
+            echo "用法: vote [status|on|always|off|mv N|init N|max N|step N]"
+            return 1 ;;
+    esac
+}
+
+
 # ---------------------------------------------------------------- 充电阶梯解锁
 # 「阶梯」的两个来源：系统 thermal HAL 按温度写 charge_control_limit /
 # thermal_charging，以及驱动按电池温度自己分档。unlock 只动 HAL 侧——
@@ -3845,6 +4276,7 @@ sd_unlock_restore() {
     return 0
 }
 
+
 sd_unlock_tick() {
     local on p cur n=0 now
     on=$(sd_state_get chg_unlock 0)
@@ -3878,6 +4310,7 @@ sd_unlock_tick() {
     return 0
 }
 
+
 # ---------------------------------------------------------------- 充电快照
 
 # 以前查一次充电问题要 cat 七八个节点：usb 电压、电流上限、电池电流、
@@ -3908,6 +4341,7 @@ sd_uv_norm() {
     _sd_rv=$v
     return 0
 }
+
 
 _sd_chg_fmt() {
     awk -v a="$1" -v b="$2" -v c="$3" -v d="$4" 'BEGIN {
@@ -4115,6 +4549,7 @@ _sd_tier_row() {
     return 0
 }
 
+
 # 把真正能改充电电流的节点全列出来，谁在限一眼可见。
 # 3.0.8 删掉了 horae 开关：它只管 CPU/GPU 降频与亮度，跟充电无关。
 sd_tier_report() {
@@ -4259,11 +4694,13 @@ EOF
     return 0
 }
 
+
 sd_hz_write() {
     settings put system peak_refresh_rate "$1" 2>/dev/null
     settings put system min_refresh_rate "$1" 2>/dev/null
     return 0
 }
+
 
 sd_hz_lowpower() {
     local v
@@ -4285,6 +4722,7 @@ sd_hz_mcfr_on() {
     return 0
 }
 
+
 sd_hz_mcfr_off() {
     local prev
     prev=$(sd_state_get hz_prev_mcfr "")
@@ -4304,10 +4742,12 @@ sd_hz_mcfr_off() {
     return 0
 }
 
+
 sd_hz_mcfr_relax() {
     [ -n "$(sd_state_get hz_prev_mcfr "")" ] && sd_hz_mcfr_off
     return 0
 }
+
 
 sd_hz_restore() {
     local p m
@@ -4328,6 +4768,7 @@ sd_hz_restore() {
     sd_state_set hz_prev_min ""
     return 0
 }
+
 
 sd_hz_set() {
     local v="$1" force="${2:-}" sup now cur prev_p prev_m prev_hard
@@ -4477,6 +4918,7 @@ sd_bcc_parse() {
     return 0
 }
 
+
 sd_cells_count_v() {
     local v0="$1" v1="$2" d sum
     _sd_rv=1
@@ -4489,6 +4931,7 @@ sd_cells_count_v() {
     _sd_rv=2
     return 0
 }
+
 
 sd_cells_resolve() {
     local v0="${1:-}" v1="${2:-}" raw rest n mode pv=""
@@ -4527,6 +4970,7 @@ sd_cells_resolve() {
     return 0
 }
 
+
 sd_volt_pack() {
     local mv="${1:-}" n="${2:-2}" b=""
     _sd_vsrc=""
@@ -4548,6 +4992,7 @@ sd_volt_pack() {
     _sd_rv=$((mv * n)); _sd_vsrc=scale
     return 0
 }
+
 
 # 电池电流的 5 点中值。
 # 欧加机器的 bcc 电流是瞬时值，充电时会在两档之间来回脉动：4.4V 电芯内阻约 60mΩ，
@@ -4593,6 +5038,7 @@ sd_power_median() {
     [ -n "$_sd_rv" ] || _sd_rv="$raw"
     return 0
 }
+
 
 sd_power_json() {
     local c mv w st cap t ma src=ps cells=1 neg="" scale
@@ -4792,6 +5238,7 @@ sd_prop_fix() {
     rm -f "$t" 2>/dev/null
     return 0
 }
+
 
 # 统一走 -a：即使修复失败也不让 "Binary file ... matches" 混进版本号
 sd_prop_get() {

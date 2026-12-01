@@ -146,8 +146,9 @@ sd_daemon() {
     sd_zone_scan
     sd_session daemon "守护启动"
     sd_info daemon "守护启动 pid=$$"
+    sd_vote_recover
 
-    trap 'sd_info daemon "收到 TERM，退出"; sd_spoof_clear; sd_shell_emul 0; sd_scr_release; sd_unlock_restore; rm -rf "$SD_RUN/daemon.lock"; rm -f "$SD_RUN/daemon.pid" "$SD_RUN/daemon.ver" "$SD_RUN/launch.pid"; exit 0' TERM INT
+    trap 'sd_info daemon "收到 TERM，退出"; sd_vote_release "守护退出"; sd_spoof_clear; sd_shell_emul 0; sd_scr_release; sd_unlock_restore; rm -rf "$SD_RUN/daemon.lock"; rm -f "$SD_RUN/daemon.pid" "$SD_RUN/daemon.ver" "$SD_RUN/launch.pid"; exit 0' TERM INT
 
     trap 'sd_info daemon "收到重载信号，立即刷新参数"; [ -n "${_sd_sp:-}" ] && kill "$_sd_sp" 2>/dev/null; _sd_reload=1' USR1
 
@@ -218,6 +219,7 @@ sd_daemon() {
             _sd_last_out=0
         else
             sd_scr_tick
+            sd_vote_tick
             sd_cool_tick
             sd_unlock_tick
             sd_chg_snapshot "$_sd_chg"

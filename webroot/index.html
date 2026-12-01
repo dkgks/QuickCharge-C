@@ -75,7 +75,7 @@
   .hint{font-size:12px;color:var(--dim);margin-top:10px;line-height:1.6}
   .switch input{width:18px;height:18px;accent-color:var(--accent)}
   /* 纯文字提示走 block：flex 容器里的长中文串不收缩，会顶出卡片右边 */
-  #shellHint,#hotCutHint,#battSpHint,#thermalHint,#coreHint,#hzHint{display:block;line-height:1.55}
+  #shellHint,#hotCutHint,#battSpHint,#thermalHint,#voteHint,#coreHint,#hzHint{display:block;line-height:1.55}
   .acts{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:4px}
   .acts.acts3{grid-template-columns:repeat(3,1fr)}
   .acts button{
@@ -238,6 +238,9 @@
 
   <button id="unlockBtn" class="bigbtn">解除充电阶梯限流</button>
   <div class="switch" id="thermalHint" style="margin-top:8px">解除 HAL 温控降档，原值自动备份</div>
+
+  <button id="voteBtn" class="bigbtn">亮屏快充 · 协议投票接管</button>
+  <div class="switch" id="voteHint" style="margin-top:8px">仅在 UFCS/PPS 下有效；默认关，42℃ 自动撤销</div>
   </div></div>
 </div>
 
@@ -694,10 +697,23 @@
     $("thermalHint").textContent = d.unlock === true
       ? "已清零 HAL 限流节点，需手动关闭还原"
       : "解除 HAL 温控降档，原值自动备份";
+    var vm = d.vote || "off";
+    $("voteBtn").className = vm !== "off" ? "bigbtn on" : "bigbtn";
+    $("voteBtn").textContent = vm !== "off"
+      ? (d.vote_active === true
+          ? "投票接管中 · " + (d.vote_ma || 0) + "mA · 点击关闭"
+          : (vm === "always" ? "已开启（一直）· 等待协议" : "已开启（仅亮屏）· 等待协议"))
+      : "亮屏快充 · 协议投票接管";
+    $("voteHint").textContent = vm !== "off"
+      ? (d.vote_active === true
+          ? "已接管协议电流票；电压到目标会自动收，42℃ 撤销"
+          : "已开启但当前未接管：需要 UFCS/PPS 充电中，VOOC 私有协议不支持")
+      : "仅在 UFCS/PPS 下有效；默认关，42℃ 自动撤销";
     var ct = (d.core && d.core !== "off") ? Number(d.core) : 0;
     var xp = [];
     if (bsp > 0) xp.push("电池 " + bsp + "℃");
     if (d.unlock === true) xp.push("阶梯已解锁");
+    if (vm !== "off") xp.push("投票接管");
     if (ct > 0) xp.push("CPU " + ct + "℃");
     $("sumExtreme").textContent = xp.length ? xp.join(" · ") : "未开启";
     rngPush("coreT", ct > 0 ? ct : 45);
@@ -1145,6 +1161,15 @@
       }
       $("battSp").disabled = true;
       apply("batt off", "电池 NTC 伪装已关闭");
+    });
+    $("voteBtn").addEventListener("click", function () {
+      var el = this;
+      if (!hasCls(el, "on")) {
+        ask("协议投票接管绕过内核仲裁直接调节 UFCS / PPS 电流票（对原装 SuperVOOC 无效）。\n电池 ≥42℃ 自动撤销，确定开启（仅亮屏）？",
+          function () { apply("vote on", "协议投票接管已开启"); });
+        return;
+      }
+      apply("vote off", "协议投票接管已关闭");
     });
     $("unlockBtn").addEventListener("click", function () {
       var el = this;
