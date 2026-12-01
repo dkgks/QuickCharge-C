@@ -2375,8 +2375,18 @@ static void chg_line(char *out, size_t n, char *sig, size_t sn)
 static int g_vote_on = 0;
 static char g_vote_proto[16] = "";
 static int g_vote_ma = 0;
-static int g_vote_at = 0;
+static long g_vote_at = 0;
 static char g_vote_why[128] = "";
+
+static long vote_now_s(void)
+{
+    struct timespec ts;
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) return (long)ts.tv_sec;
+#endif
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) return (long)ts.tv_sec;
+    return (long)time(NULL);
+}
 
 static void read_boot_id(char *out, size_t n)
 {
@@ -2502,9 +2512,10 @@ static int vote_unsafe(void)
 {
     if (access(g_vote_hold, F_OK) == 0) return 1;
     if (access(g_vote_cool, F_OK) == 0) {
-        int until = 0;
-        if (read_int(g_vote_cool, &until) == 0 && until > 0) {
-            if (up_ticks() < until) return 1;
+        char cb[32] = "";
+        if (read_line(g_vote_cool, cb, sizeof cb) == 0 && cb[0]) {
+            long until = atol(cb);
+            if (until > 0 && vote_now_s() < until) return 1;
         }
         unlink(g_vote_cool);
     }
@@ -2567,7 +2578,7 @@ static int vote_apply(const char *proto)
     g_vote_on = 1;
     snprintf(g_vote_proto, sizeof g_vote_proto, "%s", proto);
     g_vote_ma = ma;
-    g_vote_at = up_ticks();
+    g_vote_at = vote_now_s();
     g_vote_why[0] = 0;
     log_msg("I", "vote", "已接管 %s 电流投票：%dmA（原值 %d）", vote_name(proto), ma, orig);
     return 0;
@@ -2641,7 +2652,7 @@ static int vote_adjust(void)
         return -1;
     }
 
-    int now = up_ticks();
+    long now = vote_now_s();
     if (now - g_vote_at < 3) return 0;
 
     int maxv = vote_max_for(g_vote_proto);
@@ -2688,7 +2699,7 @@ static void vote_tick(void)
     if (bt >= 42) {
         if (access(g_vote_lease, F_OK) == 0) vote_release("电池到熔断线");
         char cb[32];
-        snprintf(cb, sizeof cb, "%d\n", up_ticks() + 300);
+        snprintf(cb, sizeof cb, "%ld\n", vote_now_s() + 300);
         write_str(g_vote_cool, cb);
         return;
     }
