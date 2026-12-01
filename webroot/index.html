@@ -209,6 +209,12 @@
     <input type="checkbox" id="hotCutOff"><label for="hotCutOff">关闭高温保护</label>
   </div>
   <div class="switch" id="hotCutHint" style="margin-top:2px">开启后超温自动撤回伪装，降 3℃ 恢复</div>
+
+  <div class="row" style="margin-top:20px"><label>UFCS / PPS 自动提流</label><span class="val" id="ufV">—</span></div>
+  <div class="switch" style="margin-top:4px">
+    <input type="checkbox" id="ufAuto"><label for="ufAuto">开启 UFCS / PPS 自动提流</label>
+  </div>
+  <div class="switch" id="ufHint" style="margin-top:2px">检测到公有快充就接管，拔线与超温自动交还</div>
   </div></div>
 </div>
 
@@ -238,9 +244,6 @@
 
   <button id="unlockBtn" class="bigbtn">解除充电阶梯限流</button>
   <div class="switch" id="thermalHint" style="margin-top:8px">解除 HAL 温控降档，原值自动备份</div>
-
-  <button id="voteBtn" class="bigbtn">亮屏快充 · 协议投票接管</button>
-  <div class="switch" id="voteHint" style="margin-top:8px">仅在 UFCS/PPS 下有效；默认关，42℃ 自动撤销</div>
   </div></div>
 </div>
 
@@ -284,7 +287,7 @@
 
 <footer>
   Quick Charge · Fork by dkgks（基于 Xiaohao）
-  <div class="lic">开源免费 · 仅限个人学习测试</div>
+  <div class="lic">GPLv3 开源免费</div>
 </footer>
 
 <div id="toast"></div>
@@ -697,23 +700,28 @@
     $("thermalHint").textContent = d.unlock === true
       ? "已清零 HAL 限流节点，需手动关闭还原"
       : "解除 HAL 温控降档，原值自动备份";
-    var vm = d.vote || "off";
-    $("voteBtn").className = vm !== "off" ? "bigbtn on" : "bigbtn";
-    $("voteBtn").textContent = vm !== "off"
-      ? (d.vote_active === true
-          ? "投票接管中 · " + (d.vote_ma || 0) + "mA · 点击关闭"
-          : (vm === "always" ? "已开启（一直）· 等待协议" : "已开启（仅亮屏）· 等待协议"))
-      : "亮屏快充 · 协议投票接管";
-    $("voteHint").textContent = vm !== "off"
-      ? (d.vote_active === true
-          ? "已接管协议电流票；电压到目标会自动收，42℃ 撤销"
-          : "已开启但当前未接管：需要 UFCS/PPS 充电中，VOOC 私有协议不支持")
-      : "仅在 UFCS/PPS 下有效；默认关，42℃ 自动撤销";
+    var ufOn = d.uf === "on";
+    var ufAuto = Number(d.uf_auto) !== 0;
+    var pr = String(d.proto || "").toLowerCase();
+    var prName = { ufcs: "UFCS", pps: "PPS", vooc: "VOOC", pd: "PD",
+                   none: "未接电源", unknown: "无法识别" }[pr] || "未知";
+    var prOk = (pr === "ufcs" || pr === "pps");
+    var ufT = Number(d.uf_t) || 42;
+    var ufTgt = Number(d.uf_tgt) || 4400;
+    $("ufV").textContent = ufOn ? ((d.uf_ma || 0) + "mA")
+      : (!ufAuto ? "已停用" : (prOk ? "待接管" : "不适用"));
+    $("ufAuto").checked = ufAuto;
+    $("ufHint").textContent = ufOn
+      ? "接管中 · 目标 " + ufTgt + "mV · 到 " + ufT + "℃ 交还"
+      : (!ufAuto
+          ? "已手动关闭；打开上方开关可恢复"
+          : (prOk
+              ? "已检测到 " + prName + "，握手中；接通后自动接管"
+              : "当前协议 " + prName + "，不写入；换 UFCS / PPS 充电器才生效"));
     var ct = (d.core && d.core !== "off") ? Number(d.core) : 0;
     var xp = [];
     if (bsp > 0) xp.push("电池 " + bsp + "℃");
     if (d.unlock === true) xp.push("阶梯已解锁");
-    if (vm !== "off") xp.push("投票接管");
     if (ct > 0) xp.push("CPU " + ct + "℃");
     $("sumExtreme").textContent = xp.length ? xp.join(" · ") : "未开启";
     rngPush("coreT", ct > 0 ? ct : 45);
@@ -741,7 +749,8 @@
     $("hzHint").textContent = ht;
     $("hzHint").style.display = ht ? "" : "none";
     $("sumMain").textContent = "目标 " + d.shell_temp + "℃" +
-      (hc > 0 ? " · 保护 " + hc + "℃" : "");
+      (hc > 0 ? " · 保护 " + hc + "℃" : "") +
+      (ufOn ? " · 提流 " + (d.uf_ma || 0) + "mA" : "");
   }
   function hzParse(v) {
     var a = [], p = String(v || "").split(/[ ,]+/), i, n;
@@ -1162,14 +1171,10 @@
       $("battSp").disabled = true;
       apply("batt off", "电池 NTC 伪装已关闭");
     });
-    $("voteBtn").addEventListener("click", function () {
-      var el = this;
-      if (!hasCls(el, "on")) {
-        ask("协议投票接管绕过内核仲裁直接调节 UFCS / PPS 电流票（对原装 SuperVOOC 无效）。\n电池 ≥42℃ 自动撤销，确定开启（仅亮屏）？",
-          function () { apply("vote on", "协议投票接管已开启"); });
-        return;
-      }
-      apply("vote off", "协议投票接管已关闭");
+    $("ufAuto").addEventListener("change", function () {
+      var on = this.checked;
+      apply(on ? "ufcs on" : "ufcs off",
+            on ? "UFCS/PPS 自动提流已开启" : "UFCS/PPS 自动提流已关闭");
     });
     $("unlockBtn").addEventListener("click", function () {
       var el = this;

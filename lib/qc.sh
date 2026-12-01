@@ -1,9 +1,5 @@
 #!/system/bin/sh
-# ---------------------------------------------------------------
-# Quick Charge (QC) — 源码完全公开，可自由查看、修改、分发。
-# 禁止商业用途，禁止用于任何违反法律法规的场景。
-# Fully open source. Commercial use and any unlawful use prohibited.
-# ---------------------------------------------------------------
+# Quick Charge (QC) — GPLv3 开源免费
 
 [ -n "$MODDIR" ] || MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
 
@@ -36,6 +32,7 @@ SD_OPLUS_CHG="${SD_OPLUS_CHG:-/sys/class/oplus_chg/battery}"
 SD_OPLUS_USB="${SD_OPLUS_USB:-${SD_OPLUS_CHG%/*}/usb}"
 SD_MTK_CMD="${SD_MTK_CMD:-/proc/mtk_battery_cmd}"
 SD_VOTABLE="${SD_VOTABLE:-/proc/oplus-votable}"
+SD_MMS="${SD_MMS:-${SD_OPLUS_MMS:-/sys/class/oplus_mms}}"
 
 SD_OVERRIDES="$MODDIR/files"
 if mkdir -p "$SD_OVERRIDES/.wtest" 2>/dev/null; then
@@ -471,11 +468,10 @@ sd_check() {
         unknown|none) printf '[--] 协议     %s（%s）\n' "$pr" "$_sd_proto_why" ;;
         *)            printf '[ok] 协议     %s（%s）\n' "$pr" "$_sd_proto_why" ;;
     esac
-    if [ -d "$SD_VOTABLE" ]; then
-        printf '[ok] 投票     %s 存在 · 仅 UFCS/PPS 有效，本模块不写入\n' "$SD_VOTABLE"
-    else
-        printf '[--] 投票     %s 不存在 · 私有协议下本来也不适用\n' "$SD_VOTABLE"
-    fi
+    case "$_sd_proto" in
+        ufcs|pps) printf '[ok] 提流     %s（检测到公有快充，自动接管）\n' "$(sd_uf_line)" ;;
+        *)        printf '[--] 提流     %s（仅 UFCS / PPS 生效）\n' "$(sd_uf_line)" ;;
+    esac
 
     if [ "$ok" -eq 0 ]; then
         grade=D; note="温区读不到，伪装没有依据"
@@ -653,11 +649,9 @@ _st_hz_hard=""
 _st_hz_prev_mcfr=""
 _st_power_scale=""
 _st_batt_spoof=""
-_st_vote_mode=""
-_st_vote_mv=""
-_st_vote_init=""
-_st_vote_max=""
-_st_vote_step=""
+_st_ufcs_auto=""
+_st_ufcs_mv=""
+_st_ufcs_t=""
 
 sd_state_load() {
     _sd_st_loaded=1
@@ -666,7 +660,7 @@ sd_state_load() {
     _st_log_level=""; _st_tick=""; _st_defrev=""
     _st_hz=""; _st_hz_prev_peak=""; _st_hz_prev_min=""; _st_hz_hard=""; _st_hz_prev_mcfr=""; _st_power_scale=""
     _st_cells_mode=""; _st_batt_spoof=""; _st_hot_cutoff=""
-    _st_vote_mode=""; _st_vote_mv=""; _st_vote_init=""; _st_vote_max=""; _st_vote_step=""
+    _st_ufcs_auto=""; _st_ufcs_mv=""; _st_ufcs_t=""
     [ -f "$SD_STATE" ] || { _st_log_level=1; _sd_lv=1; return 0; }
     local k v
     while IFS='=' read -r k v; do
@@ -706,11 +700,9 @@ sd_state_get() {
         shell_temp_manual) printf '%s' "${_st_shell_temp_manual:-${2:-0}}" ;;
         overrides_off)  printf '%s' "${_st_overrides_off:-${2:-0}}" ;;
         overrides_manual) printf '%s' "${_st_overrides_manual:-${2:-0}}" ;;
-        vote_mode)      printf '%s' "${_st_vote_mode:-${2:-off}}" ;;
-        vote_mv)        printf '%s' "${_st_vote_mv:-${2:-4400}}" ;;
-        vote_init)      printf '%s' "${_st_vote_init:-${2:-1500}}" ;;
-        vote_max)       printf '%s' "${_st_vote_max:-${2:-0}}" ;;
-        vote_step)      printf '%s' "${_st_vote_step:-${2:-200}}" ;;
+        ufcs_auto)      printf '%s' "${_st_ufcs_auto:-${2:-1}}" ;;
+        ufcs_mv)        printf '%s' "${_st_ufcs_mv:-${2:-4400}}" ;;
+        ufcs_t)         printf '%s' "${_st_ufcs_t:-${2:-42}}" ;;
         *)              printf '%s' "${2:-}" ;;
     esac
 }
@@ -1268,6 +1260,46 @@ sd_usb_present() {
     return 1
 }
 
+_sd_mms_n=0
+_sd_mms_seen=0
+_sd_mms_l=""
+_sd_mms_p=""
+
+sd_proto_forget() {
+    _sd_proto=""
+    _sd_proto_why=""
+    _sd_mms_n=0
+    _sd_mms_seen=0
+    _sd_mms_l=""
+    _sd_mms_p=""
+}
+
+# 单条 MMS 在线位：item_id=0 且 data=1 才算在线。
+sd_mms_bit() {
+    local p="$1"
+    [ -e "$SD_MMS/$p/item_id" ] || return 2
+    sd_read1 "$SD_MMS/$p/item_id" || return 2
+    [ "$_sd_rv" = 0 ] || return 1
+    sd_read1 "$SD_MMS/$p/data" || return 2
+    [ "$_sd_rv" = 1 ] || return 1
+    return 0
+}
+
+sd_mms_scan() {
+    local p st
+    _sd_mms_n=0; _sd_mms_seen=0; _sd_mms_l=""; _sd_mms_p=""
+    for p in ufcs pps vooc pd; do
+        [ -e "$SD_MMS/$p/item_id" ] || continue
+        _sd_mms_seen=$((_sd_mms_seen + 1))
+        sd_mms_bit "$p"; st=$?
+        [ "$st" = 0 ] || continue
+        _sd_mms_n=$((_sd_mms_n + 1))
+        _sd_mms_l="${_sd_mms_l:+$_sd_mms_l,}$p"
+        [ -n "$_sd_mms_p" ] || _sd_mms_p=$p
+    done
+    return 0
+}
+
 sd_proto_resolve() {
     [ -n "$_sd_proto" ] && return 0
     local t="" v="" c="" p tech="" vooc="" why=""
@@ -1277,7 +1309,18 @@ sd_proto_resolve() {
         _sd_proto=none; _sd_proto_why="未接适配器"; return 0
     fi
 
-    # 1) 欧加的 charge_technology 是驱动自己维护的档位：1~13 私有，14 起公有。
+    # 1) MMS 在线位优先：PMS110 上 type 恒 Unknown、tech 拔线后仍是旧值，
+    #    仅一条在线时采信，多条同时在线判 unknown，全离线回退老判据。
+    sd_mms_scan
+    if [ "$_sd_mms_seen" -gt 0 ]; then
+        case "$_sd_mms_n" in
+            1) _sd_proto=$_sd_mms_p; _sd_proto_why="mms:$_sd_mms_p"; return 0 ;;
+            0) ;;
+            *) _sd_proto=unknown; _sd_proto_why="mms 同时在线 $_sd_mms_l"; return 0 ;;
+        esac
+    fi
+
+    # 2) 欧加的 charge_technology 是驱动自己维护的档位：1~13 私有，14 起公有。
     #    usb/type 在私有协议在线时也可能写 USB_PD（充电器先 PD 握手再切 VOOC），
     #    以前先看 type 串，一个 USB_PD 就把 30W VOOC 判成 PD，永远回不来。
     sd_read1 "$SD_OPLUS_CHG/charge_technology" && tech=$_sd_rv
@@ -2268,7 +2311,7 @@ sd_hot_cutoff_chk() {
             _sd_hot_cut=1
             sd_shell_emul 0
             sd_scr_release
-            sd_vote_release "高温保护"
+            sd_uf_release "高温保护"
             sd_unlock_restore
             sd_spoof_batt_off
             [ -n "${_st_core_temp:-}" ] && [ "$_st_core_temp" != off ] && sd_spoof_clear_scope core
@@ -3606,6 +3649,12 @@ sd_scr_tick() {
         return 0
     fi
 
+    # UFCS/PPS 接管的是协议侧票；电池侧 FCC 再压一道会把票架空，交给 ufcs
+    if [ -f "$SD_UF_LEASE" ]; then
+        if sd_scr_active; then sd_scr_release; _sd_scr_log=""; fi
+        return 0
+    fi
+
     sd_batt_status_v
     case "$_sd_rv" in
         Charging) ;;
@@ -3885,358 +3934,260 @@ sd_cool_tick() {
     return 0
 }
 
-# ---------------------------------------------------------------- 协议投票接管
-# UFCS / PPS 下卡住亮屏功率的通常是 /proc/oplus-votable/{UFCS,PPS}_CURR：
-# 写 force_val + force_active=1 直接覆盖 MIN 仲裁，不触动会触发重协商的 cool_down；
-# 仅按电芯电压闭环调节，并严格做 42℃ 熔断、Full/退出撤销与系统收回让渡。
-SD_VOTE_LEASE="$SD_DATA/vote.lease"
-SD_VOTE_HOLD="$SD_RUN/vote.hold"
-SD_VOTE_COOL="$SD_RUN/vote.cool"
-SD_OPLUS_MMS="${SD_OPLUS_MMS:-/sys/class/oplus_mms}"
+# ---------------------------------------------------------------- UFCS / PPS 自动提流
+# 只用 /proc/oplus-votable 的通用节点语义；控制律为独立比例闭环（误差 / 2，死区 ±80mV），
+# 与第三方查表无关；兼容 µA/mA 节点、双电芯折半与写回校验。
+SD_UF_LEASE="$SD_RUN/ufcs.lease"
+SD_UF_HOLD="$SD_RUN/ufcs.hold"
+SD_UF_COOL="$SD_RUN/ufcs.cool"
+SD_UF_STATE="$SD_RUN/ufcs.state"
 
-_sd_vote_on=0
-_sd_vote_proto=""
-_sd_vote_ma=0
-_sd_vote_at=0
-_sd_vote_why=""
+_sd_uf_on=0
+_sd_uf_ma=0
+_sd_uf_mv=0
+_sd_uf_val=0
+_sd_uf_d=""
+_sd_uf_u=""
+_sd_uf_next=0
 
-sd_vote_mv()   { sd_state_int vote_mv 4400 3800 4560; }
-sd_vote_init() { sd_state_int vote_init 1500 500 10000; }
-sd_vote_step() { sd_state_int vote_step 200 50 1000; }
+sd_uf_auto() { [ "$(sd_state_get ufcs_auto 1)" = 0 ] && return 1; return 0; }
+sd_uf_mv()   { sd_state_int ufcs_mv 4400 4000 4600; }
+sd_uf_tmax() { sd_state_int ufcs_t 42 36 60; }
 
-sd_vote_max() {
-    local v def
+# 节点目录：先试常见名，再按关键字模糊扫描。
+sd_uf_locate() {
+    local d n up
     case "$1" in
-        ufcs) def=10900 ;;
-        pps)  def=5800 ;;
-        *)    def=5000 ;;
+        ufcs) up=UFCS ;;
+        pps)  up=PPS ;;
+        *) return 1 ;;
     esac
-    v=$(sd_state_int vote_max 0 0 13500)
-    [ "$v" -gt 0 ] && { printf '%s' "$v"; return 0; }
-    printf '%s' "$def"
-}
-
-sd_vote_name() {
-    case "$1" in
-        ufcs) printf 'UFCS' ;;
-        pps)  printf 'PPS' ;;
-        *)    printf '%s' "$1" ;;
-    esac
-}
-
-sd_vote_node() {
-    case "$1" in
-        ufcs) printf '%s/UFCS_CURR' "$SD_VOTABLE" ;;
-        pps)  printf '%s/PPS_CURR' "$SD_VOTABLE" ;;
-        *)    return 1 ;;
-    esac
-}
-
-sd_vote_proto_v() {
-    _sd_proto=""
-    sd_proto_resolve
-    case "$_sd_proto" in
-        ufcs|pps) _sd_rv=$_sd_proto; return 0 ;;
-    esac
-    _sd_vote_why="当前协议是 $(sd_proto_text)"
+    for d in "$SD_VOTABLE/${up}_CURR" "$SD_VOTABLE/$up" "$SD_VOTABLE/${up}_curr"; do
+        [ -e "$d/force_val" ] && { _sd_uf_d=$d; return 0; }
+    done
+    for d in "$SD_VOTABLE"/*; do
+        [ -e "$d/force_val" ] || continue
+        n=${d##*/}
+        case "$n" in
+            *[Uu][Ff][Cc][Ss]*) [ "$1" = ufcs ] || continue ;;
+            *[Pp][Pp][Ss]*)     [ "$1" = pps ]  || continue ;;
+            *) continue ;;
+        esac
+        _sd_uf_d=$d
+        return 0
+    done
     return 1
 }
 
-sd_vote_proto() {
-    sd_vote_proto_v || return 1
-    printf '%s' "$_sd_rv"
-}
-
-sd_vote_online() {
-    local p="$1"
-    [ -e "$SD_OPLUS_MMS/$p/item_id" ] || return 0
-    sd_read1 "$SD_OPLUS_MMS/$p/item_id" && [ "$_sd_rv" = 0 ] || return 1
-    sd_read1 "$SD_OPLUS_MMS/$p/data" && [ "$_sd_rv" = 1 ] || return 1
-    return 0
-}
-
-sd_vote_lease_write() {
-    printf '%s %s %s\n' "$1" "$2" "$3" >"$SD_VOTE_LEASE" 2>/dev/null
-}
-
-sd_vote_lease_read() {
-    [ -f "$SD_VOTE_LEASE" ] || return 1
-    read -r _sd_lp _sd_lo _sd_lb 2>/dev/null <"$SD_VOTE_LEASE" || return 1
-    case "$_sd_lp" in ufcs|pps) ;; *) return 1 ;; esac
-    case "$_sd_lo" in ''|*[!0-9]*) return 1 ;; esac
-    return 0
-}
-
-sd_vote_unsafe() {
-    local n
-    if [ -f "$SD_VOTE_HOLD" ]; then
-        return 0
-    fi
-    if [ -f "$SD_VOTE_COOL" ]; then
-        read -r n 2>/dev/null <"$SD_VOTE_COOL"
-        case "$n" in ''|*[!0-9]*) rm -f "$SD_VOTE_COOL" 2>/dev/null; return 1 ;; esac
-        [ "$(qc_up)" -lt "$n" ] && return 0
-        rm -f "$SD_VOTE_COOL" 2>/dev/null
-    fi
-    return 1
-}
-
-sd_vote_apply() {
-    local proto node orig ma
-    proto=$1
-    node=$(sd_vote_node "$proto") || return 1
-    [ -e "$node/force_val" ] || { _sd_vote_why="节点不存在（$node）"; return 1; }
-    [ -w "$node/force_val" ] || { _sd_vote_why="force_val 只读"; return 1; }
-
-    sd_read1 "$node/force_val" || { _sd_vote_why="读不到 force_val"; return 1; }
-    orig=$_sd_rv
-    case "$orig" in ''|*[!0-9]*) orig=0 ;; esac
-
-    ma=$(sd_vote_init)
-    [ "$ma" -le "$(sd_vote_max "$proto")" ] || ma=$(sd_vote_max "$proto")
-
-    printf '%s' "$ma" >"$node/force_val" 2>/dev/null || { _sd_vote_why="写 force_val 失败"; return 1; }
-    if ! printf '1' >"$node/force_active" 2>/dev/null; then
-        printf '%s' "$orig" >"$node/force_val" 2>/dev/null
-        _sd_vote_why="force_active 不可写（内核未开放 override）"
-        return 1
-    fi
-    sd_read1 "$node/force_val" && [ "$_sd_rv" = "$ma" ] || {
-        printf '0' >"$node/force_active" 2>/dev/null
-        printf '%s' "$orig" >"$node/force_val" 2>/dev/null
-        _sd_vote_why="force_val 回读不一致"
-        return 1
-    }
-    sd_read1 "$node/force_active" && [ "$_sd_rv" = 1 ] || {
-        _sd_vote_why="force_active 回读不是 1"
-        return 1
-    }
-
-    sd_vote_lease_write "$proto" "$orig" "$(qc_boot_id)"
-    _sd_vote_on=1
-    _sd_vote_proto=$proto
-    _sd_vote_ma=$ma
-    _sd_vote_at=$(qc_up)
-    _sd_vote_why=""
-    sd_info vote "已接管 $(sd_vote_name "$proto") 电流投票：${ma}mA（原值 ${orig}）"
-    return 0
-}
-
-# 必须先写 force_active=0 再还原 force_val
-sd_vote_release() {
-    local reason="${1:-}" proto orig node cur
-    if ! sd_vote_lease_read; then
-        _sd_vote_on=0
-        rm -f "$SD_VOTE_LEASE" 2>/dev/null
-        return 0
-    fi
-    proto=$_sd_lp; orig=$_sd_lo
-    node=$(sd_vote_node "$proto" 2>/dev/null)
-    if [ -n "$node" ] && [ -e "$node/force_active" ]; then
-        cur=""
-        sd_read1 "$node/force_val" && cur=$_sd_rv
-        printf '0' >"$node/force_active" 2>/dev/null
-        if [ "$orig" -gt 0 ] && { [ -z "$cur" ] || [ "$cur" != "$orig" ]; }; then
-            printf '%s' "$orig" >"$node/force_val" 2>/dev/null
-        fi
-    fi
-    rm -f "$SD_VOTE_LEASE" 2>/dev/null
-    if [ "$_sd_vote_on" = 1 ]; then
-        sd_info vote "已交还 $(sd_vote_name "$proto") 电流投票${reason:+（$reason）}"
-    fi
-    _sd_vote_on=0
-    _sd_vote_proto=""
-    _sd_vote_ma=0
-    return 0
-}
-
-sd_vote_recover() {
-    sd_vote_lease_read || { rm -f "$SD_VOTE_LEASE" 2>/dev/null; return 0; }
-    if [ "$_sd_lb" != "$(qc_boot_id)" ]; then
-        rm -f "$SD_VOTE_LEASE" 2>/dev/null
-        return 0
-    fi
-    sd_vote_release "清理上次残留"
-    return 0
-}
-
-sd_vote_adjust() {
-    local proto node mv now v max step tgt
-    proto=$_sd_vote_proto
-    node=$(sd_vote_node "$proto") || return 1
-    mv=$(sd_vote_mv); max=$(sd_vote_max "$proto"); step=$(sd_vote_step)
-
-    sd_read1 "$SD_PS/battery/voltage_now" || { _sd_vote_why="读不到电池电压"; return 1; }
+# 票值统一成 mA（_sd_uf_val），记住原单位（>20000 判为 µA），写回时按同一单位写。
+sd_uf_read() {
+    local v
+    sd_read1 "$1/force_val" || return 1
     v=$_sd_rv
-    case "$v" in ''|*[!0-9]*) _sd_vote_why="电压读数异常"; return 1 ;; esac
-    [ "$v" -gt 100000 ] && v=$((v / 1000))
-    [ "$v" -ge 6000 ] && [ "$v" -le 10000 ] && v=$((v / 2))
-    [ "$v" -ge 3000 ] && [ "$v" -le 5000 ] || { _sd_vote_why="电压 ${v}mV 不在充电区间"; return 1; }
+    case "$v" in ''|*[!0-9]*) return 1 ;; esac
+    if [ "$v" -gt 20000 ]; then _sd_uf_u=ua; v=$((v / 1000)); else _sd_uf_u=ma; fi
+    _sd_uf_val=$v
+    return 0
+}
 
+sd_uf_put() {
+    local v="$2"
+    [ -n "$_sd_uf_u" ] || sd_uf_read "$1"
+    [ "$_sd_uf_u" = ua ] && v=$((v * 1000))
+    printf '%s\n' "$v" >"$1/force_val" 2>/dev/null
+}
+
+sd_uf_active_bit() {
+    sd_read1 "$1/force_active" || return 1
+    [ "$_sd_rv" = 1 ]
+}
+
+# 电池单芯等效电压 mV（兼容串联 2S 整包 6000~10000mV 自动折半）。
+sd_uf_batt_mv() {
+    local p v
+    for p in "$SD_PS/battery/voltage_now" "$SD_PS/bms/voltage_now"; do
+        [ -e "$p" ] || continue
+        sd_read1 "$p" || continue
+        sd_uv_norm "$_sd_rv" || continue
+        v=$((_sd_rv / 1000))
+        [ "$v" -ge 6000 ] && [ "$v" -le 10000 ] && v=$((v / 2))
+        [ "$v" -ge 2500 ] && [ "$v" -le 5000 ] && { _sd_uf_mv=$v; return 0; }
+    done
+    return 1
+}
+
+# 比例步进：死区 ±80mV，step=err/2 限幅 [-800, +400]，输出限幅 [1000, 6000]。
+sd_uf_next() {
+    local ma="$1" mv="$2" tgt err raw
+    tgt=$(sd_uf_mv)
+    err=$((tgt - mv))
+    if [ "$err" -le 80 ] && [ "$err" -ge -80 ]; then _sd_uf_next=$ma; return 0; fi
+    raw=$((err / 2))
+    [ "$raw" -gt 400 ] && raw=400
+    [ "$raw" -lt -800 ] && raw=-800
+    raw=$((ma + raw))
+    [ "$raw" -lt 1000 ] && raw=1000
+    [ "$raw" -gt 6000 ] && raw=6000
+    _sd_uf_next=$raw
+    return 0
+}
+
+sd_uf_cool() { qc_up >"$SD_UF_COOL" 2>/dev/null; }
+
+sd_uf_cool_ok() {
+    local t now
+    [ -f "$SD_UF_COOL" ] || return 0
+    t=$(tr -d '\r\n' <"$SD_UF_COOL" 2>/dev/null)
+    case "$t" in ''|*[!0-9]*) return 0 ;; esac
     now=$(qc_up)
-    [ $((now - _sd_vote_at)) -ge 3 ] || return 0
+    case "$now" in ''|*[!0-9]*) return 0 ;; esac
+    [ $((now - t)) -ge 300 ] && return 0
+    return 1
+}
 
-    tgt=$_sd_vote_ma
-    if [ "$v" -gt "$mv" ]; then
-        tgt=$((tgt - step))
-        [ "$tgt" -ge 1000 ] || tgt=1000
-    elif [ "$v" -lt $((mv - 200)) ] && [ "$tgt" -lt "$max" ]; then
-        tgt=$((tgt + step))
-        [ "$tgt" -le "$max" ] || tgt=$max
-    else
-        return 0
+sd_uf_release() {
+    local p orig v
+    [ -f "$SD_UF_LEASE" ] || { _sd_uf_on=0; return 0; }
+    read -r p orig <"$SD_UF_LEASE" 2>/dev/null
+    if sd_uf_locate "${p:-ufcs}"; then
+        # 先关 active 再写回原值，避免被仲裁弹回
+        printf '0\n' >"$_sd_uf_d/force_active" 2>/dev/null
+        case "$orig" in
+            ''|0|*[!0-9]*) ;;
+            *)
+                sd_uf_read "$_sd_uf_d"
+                v=$orig
+                [ "$_sd_uf_u" = ua ] && v=$((orig * 1000))
+                [ "$_sd_uf_val" -gt "$orig" ] && printf '%s\n' "$v" >"$_sd_uf_d/force_val" 2>/dev/null
+                ;;
+        esac
     fi
-    [ "$tgt" != "$_sd_vote_ma" ] || return 0
-
-    printf '%s' "$tgt" >"$node/force_val" 2>/dev/null || {
-        _sd_vote_why="写 force_val 失败"
-        return 1
-    }
-    sd_read1 "$node/force_val" && [ "$_sd_rv" = "$tgt" ] || {
-        _sd_vote_why="force_val 回读不一致"
-        return 1
-    }
-    _sd_vote_ma=$tgt
-    _sd_vote_at=$now
+    rm -f "$SD_UF_LEASE" "$SD_UF_STATE" 2>/dev/null
+    _sd_uf_on=0; _sd_uf_ma=0
+    [ -n "${1:-}" ] && sd_info charge "UFCS 交还：$1"
     return 0
 }
 
-sd_vote_tick() {
-    local mode proto
-
-    mode=$(sd_state_get vote_mode off)
-    if [ "$mode" = off ]; then
-        [ -f "$SD_VOTE_LEASE" ] && sd_vote_release "开关关闭"
-        _sd_vote_on=0
-        return 0
+sd_uf_engage() {
+    local p="$1" orig=0
+    _sd_uf_u=""
+    sd_uf_locate "$p" || return 1
+    [ -w "$_sd_uf_d/force_val" ] || return 1
+    sd_uf_read "$_sd_uf_d" && orig=$_sd_uf_val
+    _sd_uf_ma=$orig
+    [ "$_sd_uf_ma" -ge 800 ] || _sd_uf_ma=1200
+    if ! sd_uf_put "$_sd_uf_d" "$_sd_uf_ma"; then
+        printf '1\n' >"$SD_UF_HOLD" 2>/dev/null
+        sd_warn charge "UFCS 节点写不进，本次开机不再尝试"
+        return 1
     fi
-
-    if sd_vote_unsafe; then
-        [ -f "$SD_VOTE_LEASE" ] && sd_vote_release "$_sd_vote_why"
-        return 0
+    if ! sd_uf_read "$_sd_uf_d" || [ "$_sd_uf_val" != "$_sd_uf_ma" ]; then
+        [ "$orig" -gt 0 ] && sd_uf_put "$_sd_uf_d" "$orig"
+        printf '1\n' >"$SD_UF_HOLD" 2>/dev/null
+        sd_warn charge "UFCS force_val 回读不一致，本次开机不再尝试"
+        return 1
     fi
-
-    if sd_batt_real_v && [ "$_sd_rv" -ge 42 ]; then
-        [ -f "$SD_VOTE_LEASE" ] && sd_vote_release "电池 ${_sd_rv}℃ 到熔断线"
-        mkdir -p "$SD_RUN" 2>/dev/null
-        printf '%s\n' "$(( $(qc_up) + 300 ))" >"$SD_VOTE_COOL" 2>/dev/null
-        return 0
-    fi
-
-    if [ "$mode" = screen ] && [ "$_sd_screen_on" != 1 ]; then
-        [ -f "$SD_VOTE_LEASE" ] && sd_vote_release "息屏交还"
-        return 0
-    fi
-
-    sd_batt_status_v
-    case "$_sd_rv" in Charging) ;; *)
-        [ -f "$SD_VOTE_LEASE" ] && sd_vote_release "未在充电"
-        return 0 ;;
-    esac
-
-    if ! sd_vote_proto_v; then
-        [ -f "$SD_VOTE_LEASE" ] && sd_vote_release "$_sd_vote_why"
-        return 0
-    fi
-    proto=$_sd_rv
-
-    sd_vote_online "$proto" || {
-        [ -f "$SD_VOTE_LEASE" ] && sd_vote_release "协议已离线"
-        return 0
-    }
-
-    if [ "$_sd_vote_on" != 1 ] || [ "$_sd_vote_proto" != "$proto" ] || [ ! -f "$SD_VOTE_LEASE" ]; then
-        [ -f "$SD_VOTE_LEASE" ] && sd_vote_release "协议切换"
-        if ! sd_vote_apply "$proto"; then
-            sd_warn vote "无法接管 $(sd_vote_name "$proto")（${_sd_vote_why:-未知}），本次开机不再尝试"
-            mkdir -p "$SD_RUN" 2>/dev/null
-            printf 'hard\n' >"$SD_VOTE_HOLD" 2>/dev/null
+    if [ -e "$_sd_uf_d/force_active" ]; then
+        if ! printf '1\n' >"$_sd_uf_d/force_active" 2>/dev/null || ! sd_uf_active_bit "$_sd_uf_d"; then
+            printf '0\n' >"$_sd_uf_d/force_active" 2>/dev/null
+            [ "$orig" -gt 0 ] && sd_uf_put "$_sd_uf_d" "$orig"
+            printf '1\n' >"$SD_UF_HOLD" 2>/dev/null
+            sd_warn charge "UFCS force_active 不可写或未生效，本次开机不再尝试"
+            return 1
         fi
-        return 0
     fi
-
-    sd_read1 "$(sd_vote_node "$proto")/force_active" || _sd_rv=""
-    if [ "$_sd_rv" != 1 ]; then
-        sd_vote_release "系统已收回"
-        mkdir -p "$SD_RUN" 2>/dev/null
-        printf 'hard\n' >"$SD_VOTE_HOLD" 2>/dev/null
-        return 0
-    fi
-
-    if ! sd_vote_adjust; then
-        [ -n "$_sd_vote_why" ] && sd_warn vote "调节中止：$_sd_vote_why"
-        sd_vote_release "调节失败"
-        return 0
-    fi
+    printf '%s %s\n' "$p" "$orig" >"$SD_UF_LEASE" 2>/dev/null
+    _sd_uf_on=1
+    printf '%s %s %s\n' "$p" "$_sd_uf_ma" "$(sd_uf_mv)" >"$SD_UF_STATE" 2>/dev/null
+    sd_info charge "UFCS 接管：协议=$p 起点=${_sd_uf_ma}mA 目标=$(sd_uf_mv)mV"
     return 0
 }
 
-sd_vote_status() {
-    local mode proto node ma act v
-    mode=$(sd_state_get vote_mode off)
-    printf 'VOTE_MODE=%s;' "$mode"
-    if sd_vote_lease_read; then
-        ma=""; act=""
-        node=$(sd_vote_node "$_sd_lp" 2>/dev/null)
-        sd_read1 "$node/force_val" && ma=$_sd_rv
-        sd_read1 "$node/force_active" && act=$_sd_rv
-        printf 'VOTE_ACTIVE=YES;VOTE_PROTO=%s;VOTE_CURRENT_MA=%s;VOTE_FORCE_ACTIVE=%s;VOTE_ORIG_MA=%s;' \
-            "$_sd_lp" "${ma:-?}" "${act:-?}" "$_sd_lo"
-    else
-        printf 'VOTE_ACTIVE=NO;VOTE_PROTO=NONE;VOTE_CURRENT_MA=0;VOTE_FORCE_ACTIVE=0;VOTE_ORIG_MA=0;'
+sd_uf_tick() {
+    local p rv="" _sp="" _sma="" _smv=""
+    sd_proto_forget
+    sd_proto_resolve
+    p=$_sd_proto
+
+    if [ -f "$SD_UF_LEASE" ]; then
+        sd_uf_auto || { sd_uf_release "已停用"; return 0; }
+        case "$p" in
+            ufcs|pps) ;;
+            *) sd_uf_release "协议转为 $p"; return 0 ;;
+        esac
+        if [ "${_sd_screen_on:-1}" != 1 ]; then
+            sd_uf_release "息屏交还"
+            return 0
+        fi
+        _sd_uf_on=1
+        sd_batt_status_v
+        case "$_sd_rv" in
+            Charging) ;;
+            *) sd_uf_release "不在充电"; return 0 ;;
+        esac
+        sd_batt_real_v && rv=$_sd_rv
+        if [ -n "$rv" ] && [ "$rv" -ge "$(sd_uf_tmax)" ]; then
+            sd_uf_release "电池 ${rv}℃"
+            sd_uf_cool
+            return 0
+        fi
+        sd_uf_locate "$p" || { sd_uf_release "节点消失"; return 0; }
+        if [ -e "$_sd_uf_d/force_active" ] && ! sd_uf_active_bit "$_sd_uf_d"; then
+            sd_uf_release "系统收回 force_active"
+            return 0
+        fi
+        if [ "${_sd_uf_ma:-0}" -lt 800 ]; then
+            [ -s "$SD_UF_STATE" ] && read -r _sp _sma _smv <"$SD_UF_STATE" 2>/dev/null
+            case "${_sma:-}" in ''|*[!0-9]*) _sma=0 ;; esac
+            if [ "$_sma" -ge 800 ]; then
+                _sd_uf_ma=$_sma
+            elif sd_uf_read "$_sd_uf_d" && [ "$_sd_uf_val" -ge 800 ]; then
+                _sd_uf_ma=$_sd_uf_val
+            else
+                _sd_uf_ma=1200
+            fi
+        fi
+        sd_uf_batt_mv || return 0
+        sd_uf_next "$_sd_uf_ma" "$_sd_uf_mv"
+        [ "$_sd_uf_next" = "$_sd_uf_ma" ] && return 0
+        sd_uf_put "$_sd_uf_d" "$_sd_uf_next" || { sd_uf_release "票值写不进"; return 1; }
+        _sd_uf_ma=$_sd_uf_next
+        printf '%s %s %s\n' "$p" "$_sd_uf_ma" "$_sd_uf_mv" >"$SD_UF_STATE" 2>/dev/null
+        return 0
     fi
-    proto=$(sd_vote_proto 2>/dev/null) || proto=NONE
-    v=""; sd_read1 "$SD_PS/battery/voltage_now" && v=$_sd_rv
-    [ -n "$v" ] && [ "$v" -gt 100000 ] 2>/dev/null && v=$((v / 1000))
-    [ -n "$v" ] && [ "$v" -ge 6000 ] 2>/dev/null && [ "$v" -le 10000 ] && v=$((v / 2))
-    printf 'VOTE_TARGET_MV=%s;VOTE_BATT_MV=%s\n' "$(sd_vote_mv)" "${v:-?}"
+
+    sd_uf_auto || return 0
+    [ -f "$SD_UF_HOLD" ] && return 0
+    case "$p" in ufcs|pps) ;; *) return 0 ;; esac
+    [ "${_sd_screen_on:-1}" = 1 ] || return 0
+    sd_batt_status_v
+    case "$_sd_rv" in Charging) ;; *) return 0 ;; esac
+    sd_batt_real_v && rv=$_sd_rv
+    [ -n "$rv" ] && [ "$rv" -ge "$(sd_uf_tmax)" ] && return 0
+    sd_uf_cool_ok || return 0
+    sd_uf_engage "$p"
 }
 
-sd_vote_set() {
-    local a="${1:-status}" b="${2:-}"
-    case "$a" in
-        status|'')
-            sd_vote_status | tr ';' '\n' | sed '/^$/d'
-            return 0 ;;
-        on|screen)
-            sd_state_set vote_mode screen
-            rm -f "$SD_VOTE_HOLD" "$SD_VOTE_COOL" 2>/dev/null
-            sd_info cmd "协议投票接管 → 仅亮屏"
-            echo "已开启：仅在亮屏且 UFCS/PPS 在线时接管电流投票"
-            sd_vote_release "重新接管"
-            sd_daemon_kick
-            return 0 ;;
-        always)
-            sd_state_set vote_mode always
-            rm -f "$SD_VOTE_HOLD" "$SD_VOTE_COOL" 2>/dev/null
-            sd_info cmd "协议投票接管 → 一直"
-            echo "已开启：充电期间一直接管（含息屏）"
-            sd_vote_release "重新接管"
-            sd_daemon_kick
-            return 0 ;;
-        off)
-            sd_vote_release "手动关闭"
-            sd_state_set vote_mode off
-            sd_info cmd "协议投票接管 → 关闭"
-            echo "已关闭，投票节点已交还系统"
-            return 0 ;;
-        mv|init|max|step)
-            case "$b" in ''|*[!0-9]*) echo "用法: vote $a <数字>"; return 1 ;; esac
-            case "$a" in
-                mv)   [ "$b" -ge 3800 ] && [ "$b" -le 4560 ] || { echo "目标电压 3800~4560 mV"; return 1; } ;;
-                init) [ "$b" -ge 500 ] && [ "$b" -le 10000 ] || { echo "初始票值 500~10000 mA"; return 1; } ;;
-                max)  [ "$b" -ge 0 ] && [ "$b" -le 13500 ] || { echo "上限 0~13500 mA（0=按协议默认）"; return 1; } ;;
-                step) [ "$b" -ge 50 ] && [ "$b" -le 1000 ] || { echo "步进 50~1000 mA"; return 1; } ;;
-            esac
-            sd_state_set "vote_$a" "$b"
-            sd_info cmd "投票参数 vote_$a=$b"
-            echo "vote_$a = $b"
-            sd_daemon_kick
-            return 0 ;;
-        *)
-            echo "用法: vote [status|on|always|off|mv N|init N|max N|step N]"
-            return 1 ;;
-    esac
+sd_uf_recover() {
+    rm -f "$SD_UF_HOLD" 2>/dev/null
+    [ -f "$SD_UF_LEASE" ] && sd_uf_release "启动自检"
+    return 0
+}
+
+sd_uf_state() { [ -f "$SD_UF_LEASE" ] && printf on || printf off; }
+
+sd_uf_line() {
+    local p="" _sp="" _sma="" _smv=""
+    if [ -f "$SD_UF_LEASE" ]; then
+        read -r p _ <"$SD_UF_LEASE" 2>/dev/null
+        [ -s "$SD_UF_STATE" ] && read -r _sp _sma _smv <"$SD_UF_STATE" 2>/dev/null
+        case "$_sma" in ''|*[!0-9]*) _sma="" ;; esac
+        printf '%s 接管中 %smA' "${p:-?}" "${_sma:-${_sd_uf_ma:-0}}"
+        return 0
+    fi
+    [ "$(sd_state_get ufcs_auto 1)" = 0 ] && { printf '已停用'; return 0; }
+    [ -f "$SD_UF_HOLD" ] && { printf '本机节点不可写'; return 0; }
+    printf '待协议'
 }
 
 

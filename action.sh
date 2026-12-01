@@ -1,9 +1,5 @@
 #!/system/bin/sh
-# ---------------------------------------------------------------
-# Quick Charge (QC) — 源码完全公开，可自由查看、修改、分发。
-# 禁止商业用途，禁止用于任何违反法律法规的场景。
-# Fully open source. Commercial use and any unlawful use prohibited.
-# ---------------------------------------------------------------
+# Quick Charge (QC) — GPLv3 开源免费
 
 sd_usage() {
     cat <<'EOF'
@@ -33,8 +29,9 @@ Quick Charge (QC) 控制入口。
   pscale <50-200>              电流校准百分比，读数偏低/偏高时微调（默认 100）
   cells <auto|1|2>             电芯数：自动判断 / 强制单芯 / 强制双芯
   unlock <on|off>              取消充电阶梯限流（写 thermal HAL 的限流节点，不按温度撤销）
-  vote [status|on|always|off]  协议电流投票接管：on=仅亮屏，always=一直（默认关）
-  vote mv|init|max|step <N>    投票参数：目标电压mV / 初始票mA / 上限mA / 步进mA
+  ufcs <on|off>                UFCS / PPS 自动提流（默认开；检测到公有快充就接管）
+  ufcs mv <4000-4600>          目标电池电压 mV
+  ufcs t <36-60>               提流熔断温度 ℃
   tiers                        充电阶梯诊断：列出所有能限流的节点与当前值
   level <0-4>                  日志 0关（默认） 1事件 2详细 3逐轮 4调试；开 1/2 会先写环境头
   logs [e|w|i|d|boot|daemon|N] 查看日志
@@ -137,6 +134,7 @@ sd_do_status() {
                     fi
                 fi ;;
     esac
+    printf '公有提流  %s\n' "$(sd_uf_line)"
     dpid=$(sd_daemon_pid 2>/dev/null)
     case "$(sd_mount_mode)" in
         nomount)      nmn=$(wc -l <"$SD_NM_LIST" 2>/dev/null | tr -d ' ')
@@ -235,16 +233,16 @@ sd_do_json() {
         "$(sd_state_get hot_cutoff off)" \
         "$(sd_batt_real_v && printf '%s' "$_sd_rv" || printf 'null')" \
         "$([ "$(sd_state_get chg_unlock 0)" = 1 ] && echo true || echo false)"
-    local _vm _va _vma _vn
-    _vm=$(sd_state_get vote_mode off)
-    _va=false; _vma=0
-    if sd_vote_lease_read; then
-        _va=true
-        _vn=$(sd_vote_node "$_sd_lp" 2>/dev/null)
-        [ -n "$_vn" ] && sd_read1 "$_vn/force_val" && _vma=$_sd_rv
-    fi
-    case "$_vma" in ''|*[!0-9]*) _vma=0 ;; esac
-    printf '"vote":"%s","vote_active":%s,"vote_ma":%s,' "$_vm" "$_va" "$_vma"
+    sd_proto_forget
+    sd_proto_resolve
+    local _ufp="" _ufma=0 _ufmv=0
+    [ -s "$SD_UF_STATE" ] && read -r _ufp _ufma _ufmv <"$SD_UF_STATE" 2>/dev/null
+    case "$_ufma" in ''|*[!0-9]*) _ufma=0 ;; esac
+    case "$_ufmv" in ''|*[!0-9]*) _ufmv=0 ;; esac
+    printf '"proto":"%s","uf":"%s","uf_auto":%s,"uf_ma":%s,"uf_mv":%s,"uf_t":%s,"uf_tgt":%s,' \
+        "${_sd_proto:-unknown}" "$(sd_uf_state)" "$(sd_state_int ufcs_auto 1 0 1)" \
+        "$_ufma" "$_ufmv" "$(sd_state_int ufcs_t 42 36 60)" \
+        "$(sd_state_int ufcs_mv 4400 4000 4600)"
     printf '"log_level":%s,"tick":%s,"mounted":%s,"daemon":%s,"daemon_age":%s,"boot_count":%s,"safety":%s,' \
         "$(sd_state_int log_level 0 0 4)" "$(sd_state_int tick 15 5 300)" \
         "$mt" "$dm" "$dage" "$bc" "$([ "$bc" -gt 3 ] && echo true || echo false)"
@@ -537,7 +535,28 @@ case "$1" in
                              echo "强制锁定已关闭，交回系统策略" ;;
                  *)          echo "用法: hzguard on|off"; exit 1 ;;
              esac ;;
-    vote)    shift; sd_vote_set "${1:-status}" "${2:-}" ;;
+    ufcs)    shift
+             case "${1:-on}" in
+                 on)  sd_state_set ufcs_auto 1; rm -f "$SD_UF_HOLD" "$SD_UF_COOL" 2>/dev/null
+                      sd_info cmd "UFCS/PPS 自动提流 → 开"
+                      echo "UFCS/PPS 自动提流：开" ;;
+                 off) sd_state_set ufcs_auto 0; sd_uf_release "手动停用"
+                      sd_info cmd "UFCS/PPS 自动提流 → 关"
+                      echo "UFCS/PPS 自动提流：关" ;;
+                 mv)  v="${2:-}"
+                      case "$v" in ''|*[!0-9]*) echo "目标电压需为 4000~4600 的整数"; exit 1 ;; esac
+                      { [ "$v" -ge 4000 ] && [ "$v" -le 4600 ]; } || { echo "目标电压需为 4000~4600 的整数"; exit 1; }
+                      sd_state_set ufcs_mv "$v"
+                      sd_info cmd "UFCS 目标电压 → ${v}mV"
+                      echo "目标电压 -> ${v}mV" ;;
+                 t)   v="${2:-}"
+                      case "$v" in ''|*[!0-9]*) echo "熔断温度需为 36~60 的整数"; exit 1 ;; esac
+                      { [ "$v" -ge 36 ] && [ "$v" -le 60 ]; } || { echo "熔断温度需为 36~60 的整数"; exit 1; }
+                      sd_state_set ufcs_t "$v"
+                      sd_info cmd "UFCS 熔断温度 → ${v}℃"
+                      echo "熔断温度 -> ${v}℃" ;;
+                 *)   echo "用法：ufcs on|off|mv <4000-4600>|t <36-60>"; exit 1 ;;
+             esac ;;
     power)   sd_power_json ;;
     chg)     if sd_use_c; then
                  "$MODDIR/bin/qcmon" chg 2>/dev/null || sd_chg_line
@@ -617,6 +636,7 @@ case "$1" in
         sd_shell_emul 0
         sd_scr_release
         sd_unlock_restore
+        sd_uf_release "恢复初始状态"
         sd_hz_restore
         sd_umount_overrides purge
         printf '0\n' 2>/dev/null >"$SD_DATA/boot.count"
@@ -646,7 +666,7 @@ esac
 
 _rc=$?
 case "$_CMD" in
-    temp|shell|core|noncore|base|batt|cutoff|unlock|level|hz|hzguard)
+    temp|shell|core|noncore|base|batt|cutoff|unlock|ufcs|level|hz|hzguard)
         sd_ensure_daemon >/dev/null 2>&1
         sd_daemon_kick ;;
 esac

@@ -15,7 +15,7 @@
 
 ## 快速上手
 
-1. 前往 [Releases](https://github.com/dkgks/QuickCharge-C/releases/latest) 下载 `QuickCharge-v3.1.21-c.zip`。
+1. 前往 [Releases](https://github.com/dkgks/QuickCharge-C/releases/latest) 下载 `QuickCharge-v3.1.22-c.zip`。
 2. 在 Magisk / KernelSU / APatch 中刷入模块并重启（模块内已内置经 CI 静态/交叉编译验证的 ARM64 `bin/qcmon`）。
 3. 通过 **WebUI** 或 `action.sh` / `qcmon` 命令行管理。
 
@@ -42,7 +42,7 @@ sh action.sh batt <off|20-45>               # 电池温度伪装
 sh action.sh core <off|20-100>              # 核心温度伪装
 sh action.sh noncore <off|20-100>           # 非核心温度伪装
 sh action.sh unlock <on|off>                # 快充限制解锁
-sh action.sh vote <on|always|off|status>   # UFCS/PPS 协议电流投票接管
+sh action.sh ufcs <on|off|mv N|t N>        # UFCS/PPS 自动提流（默认开，mv 4000-4600 / t 36-60）
 sh action.sh hz <off|90..185> [soft|hard]   # 刷新率锁定
 sh action.sh hzguard <on|off>               # 刷新率守护
 sh action.sh overrides <on|off>             # 覆盖层开关

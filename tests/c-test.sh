@@ -845,29 +845,41 @@ sleep 7
 chk "拔电时撤销电池温区伪装" "$(val "$(z thermal_zone0)/temp")" "36000"
 daemon_stop
 
-echo "[28] 原生 vote：UFCS 接管、2S 电压闭环加票、42℃ 熔断与 Full 交还"
+echo "[28] 原生 ufcs：MMS 优先、µA 节点、2S 折半 2s 步进、Full 交还与多协议避让"
 setup
 state charge 30
-printf 'vote_mode=screen\n' >>"$BASE/data/state.conf"
-mkdir -p "$ROOT/proc/oplus-votable/UFCS_CURR"
-printf '3000\n' >"$ROOT/proc/oplus-votable/UFCS_CURR/force_val"
-printf '0\n'    >"$ROOT/proc/oplus-votable/UFCS_CURR/force_active"
-printf 'UFCS\n' >"$ROOT/sys/class/power_supply/usb/real_type"
-printf '14\n'   >"$ROOT/sys/class/oplus_chg/battery/charge_technology"
-printf '0\n'    >"$ROOT/sys/class/oplus_chg/battery/voocchg_ing"
+mkdir -p "$ROOT/proc/oplus-votable/UFCS_CURR" \
+         "$ROOT/sys/class/oplus_mms/ufcs" \
+         "$ROOT/sys/class/oplus_mms/pps" \
+         "$ROOT/sys/class/oplus_mms/vooc" \
+         "$ROOT/sys/class/oplus_mms/pd"
+for _mp in ufcs pps vooc pd; do
+    printf '0\n' >"$ROOT/sys/class/oplus_mms/$_mp/item_id"
+    printf '0\n' >"$ROOT/sys/class/oplus_mms/$_mp/data"
+done
+printf '1\n' >"$ROOT/sys/class/oplus_mms/ufcs/data"
+printf '1500000\n' >"$ROOT/proc/oplus-votable/UFCS_CURR/force_val"
+printf '0\n'       >"$ROOT/proc/oplus-votable/UFCS_CURR/force_active"
 printf '7600000\n' >"$ROOT/sys/class/power_supply/battery/voltage_now"
 screen_on
-SD_BOOT_ID=BOOT-C1 daemon_start
+daemon_start
 sleep 6
-chk "qcmon 接管 UFCS force_active=1" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "1"
-has "qcmon 记录已接管 UFCS 电流投票" "已接管 UFCS 电流投票" "$BASE/data/log.txt"
-[ -f "$BASE/data/vote.lease" ] && ok "qcmon 写租约 vote.lease" || bad "qcmon 未写 vote.lease"
-sleep 6
-chk "2S 7600mV 自动加票 >=1700" "$([ "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_val")" -ge 1700 ] && echo 1 || echo 0)" "1"
+chk "qcmon 自动接管 UFCS force_active=1" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "1"
+has "qcmon 记录 UFCS 接管" "UFCS 接管：" "$BASE/data/log.txt"
+[ -f "$BASE/data/run/ufcs.lease" ] && ok "qcmon 写租约 ufcs.lease" || bad "qcmon 未写 ufcs.lease"
+chk "2S 7600mV 2s 切片比例加票 >=1800000µA" "$([ "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_val")" -ge 1800000 ] && echo 1 || echo 0)" "1"
 printf 'Full\n' >"$ROOT/sys/class/power_supply/battery/status"
-sleep 6
+sleep 4
 chk "qcmon Full 满电态撤销 force_active=0" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "0"
-chk "qcmon 撤销恢复原票值 3000" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_val")" "3000"
+chk "qcmon 撤销恢复 µA 原票值 1500000" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_val")" "1500000"
+printf 'Charging\n' >"$ROOT/sys/class/power_supply/battery/status"
+printf '1\n' >"$ROOT/sys/class/oplus_mms/pps/data"
+sleep 4
+chk "双 MMS 同时在线判 unknown 不接管" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "0"
+printf '0\n' >"$ROOT/sys/class/oplus_mms/pps/data"
+printf 'ufcs_auto=0\n' >>"$BASE/data/state.conf"
+sleep 4
+chk "ufcs_auto=0 停用时不接管" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "0"
 daemon_stop
 
 echo

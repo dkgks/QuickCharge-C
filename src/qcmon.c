@@ -1,7 +1,7 @@
 /*
  * qcmon — Quick Charge 守护进程（C 版）
  *
- * 源码完全公开 · 禁止商用与非法用途
+ * GPLv3 开源免费
  *
  * 与 lib/qc.sh 的 sd_daemon 一一对应，覆盖同样的热路径：
  *   温区扫描 → 屏幕状态 → 电流墙 → 亮屏快充 → 伪装补齐 → 电池伪装
@@ -78,11 +78,9 @@ typedef struct {
     char hz_prev_mcfr[16];
     char cells_mode[8];
     int hot_cutoff;      /* 0=off, 42-55 */
-    char vote_mode[16];  /* off/screen/always */
-    int vote_mv;         /* 3800-4560 */
-    int vote_init;       /* 500-10000 */
-    int vote_max;        /* 0=proto default, 0-13500 */
-    int vote_step;       /* 50-1000 */
+    int ufcs_auto;       /* 1=auto(default), 0=off */
+    int ufcs_mv;         /* 4000-4600 */
+    int ufcs_t;          /* 36-60 */
 } conf_t;
 
 static conf_t g_c;
@@ -112,7 +110,7 @@ static char g_shellproc[MAXPATH];
 /* 运行时状态文件，命名与 shell 版一致 */
 static char g_scr_orig[320], g_scr_way[320], g_scr_fail[320], g_scr_bad[320], g_fcc_norm[320], g_fcc_node[320];
 static char g_unlock_orig[320];
-static char g_vote_lease[320], g_vote_hold[320], g_vote_cool[320];
+static char g_uf_lease[320], g_uf_hold[320], g_uf_cool[320], g_uf_state[320];
 static char g_spoof_flag[320];
 static char g_sensor[320];
 static char g_hb[320];
@@ -177,6 +175,8 @@ static void sync_desc(void);
 static void shell_emul_reset(void);
 /* cool_down 记日志要读电池电流，定义在快照段 */
 static long chg_current(void);
+static void uf_release(const char *reason);
+static void uf_tick(void);
 
 /* 静态二进制拿不到 Android 的时区库（没有 /usr/share/zoneinfo），
  * localtime_r 会直接落到 UTC，日志比本地时间早 8 小时，和脚本打的行对不上。
@@ -329,16 +329,14 @@ static void conf_defaults(void)
     snprintf(g_c.temp_mode, sizeof g_c.temp_mode, "off");
     snprintf(g_c.hz, sizeof g_c.hz, "off");
     snprintf(g_c.cells_mode, sizeof g_c.cells_mode, "auto");
-    snprintf(g_c.vote_mode, sizeof g_c.vote_mode, "off");
     g_c.shell_temp = 30;   /* 与 shell 侧 sd_shell_target 的缺省一致 */
     g_c.tick = 15;
     g_c.chg_unlock = 0;
     /* 默认事件级：0 只留 E，日志面板会空得没法排查 */
     g_c.log_level = 1;
-    g_c.vote_mv = 4400;
-    g_c.vote_init = 1500;
-    g_c.vote_max = 0;
-    g_c.vote_step = 200;
+    g_c.ufcs_auto = 1;
+    g_c.ufcs_mv = 4400;
+    g_c.ufcs_t = 42;
 }
 
 static int parse_i(const char *v, int def)
@@ -382,11 +380,9 @@ static void conf_load(void)
         else if (!strcmp(k, "hz_prev_mcfr")) snprintf(g_c.hz_prev_mcfr, sizeof g_c.hz_prev_mcfr, "%s", v);
         else if (!strcmp(k, "cells_mode")) snprintf(g_c.cells_mode, sizeof g_c.cells_mode, "%s", v);
         else if (!strcmp(k, "hot_cutoff")) g_c.hot_cutoff = parse_i(v, 0);
-        else if (!strcmp(k, "vote_mode")) snprintf(g_c.vote_mode, sizeof g_c.vote_mode, "%s", v);
-        else if (!strcmp(k, "vote_mv")) g_c.vote_mv = parse_i(v, 4400);
-        else if (!strcmp(k, "vote_init")) g_c.vote_init = parse_i(v, 1500);
-        else if (!strcmp(k, "vote_max")) g_c.vote_max = parse_i(v, 0);
-        else if (!strcmp(k, "vote_step")) g_c.vote_step = parse_i(v, 200);
+        else if (!strcmp(k, "ufcs_auto")) g_c.ufcs_auto = parse_i(v, 1);
+        else if (!strcmp(k, "ufcs_mv")) g_c.ufcs_mv = parse_i(v, 4400);
+        else if (!strcmp(k, "ufcs_t")) g_c.ufcs_t = parse_i(v, 42);
     }
     fclose(f);
 
@@ -395,11 +391,9 @@ static void conf_load(void)
     if (g_c.shell_temp < 20 || g_c.shell_temp > 33) g_c.shell_temp = 30;
     if (g_c.log_level < 0 || g_c.log_level > 4) g_c.log_level = 1;
     if (g_c.hot_cutoff && (g_c.hot_cutoff < 42 || g_c.hot_cutoff > 55)) g_c.hot_cutoff = 0;
-    if (g_c.vote_mv < 3800 || g_c.vote_mv > 4560) g_c.vote_mv = 4400;
-    if (g_c.vote_init < 500 || g_c.vote_init > 10000) g_c.vote_init = 1500;
-    if (g_c.vote_max < 0 || g_c.vote_max > 13500) g_c.vote_max = 0;
-    if (g_c.vote_step < 50 || g_c.vote_step > 1000) g_c.vote_step = 200;
-    if (!g_c.vote_mode[0]) snprintf(g_c.vote_mode, sizeof g_c.vote_mode, "off");
+    g_c.ufcs_auto = (g_c.ufcs_auto == 0) ? 0 : 1;
+    if (g_c.ufcs_mv < 4000 || g_c.ufcs_mv > 4600) g_c.ufcs_mv = 4400;
+    if (g_c.ufcs_t < 36 || g_c.ufcs_t > 60) g_c.ufcs_t = 42;
     if (g_c.temp_mode[0] == 0) snprintf(g_c.temp_mode, sizeof g_c.temp_mode, "off");
     /* dyn 是旧键值，等价 static */
     if (!strcmp(g_c.temp_mode, "dyn")) snprintf(g_c.temp_mode, sizeof g_c.temp_mode, "static");
@@ -1691,6 +1685,12 @@ static void scr_tick(void)
         return;
     }
 
+    /* UFCS/PPS 接管的是协议侧票；电池侧 FCC 再压一道会把票架空，交给 ufcs */
+    if (access(g_uf_lease, F_OK) == 0) {
+        if (scr_active()) { scr_release(); logged[0] = 0; }
+        return;
+    }
+
     char st[32];
     batt_status(st, sizeof st);
     if (!strcmp(st, "Full")) {
@@ -2371,14 +2371,14 @@ static void chg_line(char *out, size_t n, char *sig, size_t sn)
 }
 
 
-/* ---------------------------------------------------------------- 协议投票接管 */
-static int g_vote_on = 0;
-static char g_vote_proto[16] = "";
-static int g_vote_ma = 0;
-static long g_vote_at = 0;
-static char g_vote_why[128] = "";
+/* ---------------------------------------------------------------- UFCS / PPS 自动提流 */
+static int g_uf_on = 0;
+static char g_uf_proto[16] = "";
+static int g_uf_ma = 0;
+static int g_uf_ua = 0;
+static char g_uf_why[128] = "";
 
-static long vote_now_s(void)
+static long uf_now_s(void)
 {
     struct timespec ts;
 #ifdef CLOCK_BOOTTIME
@@ -2388,47 +2388,56 @@ static long vote_now_s(void)
     return (long)time(NULL);
 }
 
-static void read_boot_id(char *out, size_t n)
+/* MMS 在线位扫描：item_id=0 且 data=1 才算在线 */
+static void uf_mms_scan(int *seen, int *online, char *proto, size_t pn, char *list, size_t ln)
 {
-    const char *e = getenv("SD_BOOT_ID");
-    if (e && *e) { snprintf(out, n, "%s", e); return; }
-    char p[MAXPATH], b[96] = "";
-    if (read_line(rp("/proc/sys/kernel/random/boot_id", p, sizeof p), b, sizeof b) == 0) {
-        b[strcspn(b, " \t\r\n")] = 0;
-        snprintf(out, n, "%s", b);
-    } else {
-        out[0] = 0;
+    static const char *protos[] = { "ufcs", "pps", "vooc", "pd", NULL };
+    *seen = 0;
+    *online = 0;
+    proto[0] = 0;
+    if (list && ln) list[0] = 0;
+    size_t lo = 0;
+    for (int i = 0; protos[i]; i++) {
+        char p1[MAXPATH + 64], p2[MAXPATH + 64];
+        snprintf(p1, sizeof p1, "%s/%s/item_id", g_oplus_mms, protos[i]);
+        if (access(p1, F_OK) != 0) continue;
+        (*seen)++;
+        snprintf(p2, sizeof p2, "%s/%s/data", g_oplus_mms, protos[i]);
+        int v1 = -1, v2 = -1;
+        if (read_int(p1, &v1) < 0 || v1 != 0) continue;
+        if (read_int(p2, &v2) < 0 || v2 != 1) continue;
+        (*online)++;
+        if (list && ln && lo + strlen(protos[i]) + 2 < ln)
+            lo += (size_t)snprintf(list + lo, ln - lo, "%s%s", lo ? "," : "", protos[i]);
+        if (!proto[0]) snprintf(proto, pn, "%s", protos[i]);
     }
 }
 
-static int vote_max_for(const char *proto)
+static int uf_proto(char *out, size_t n)
 {
-    if (g_c.vote_max > 0) return g_c.vote_max;
-    if (!strcmp(proto, "ufcs")) return 10900;
-    if (!strcmp(proto, "pps")) return 5800;
-    return 5000;
-}
+    g_uf_why[0] = 0;
+    int seen = 0, online = 0;
+    char mp[16] = "", ml[64] = "";
+    uf_mms_scan(&seen, &online, mp, sizeof mp, ml, sizeof ml);
+    if (seen > 0) {
+        if (online == 1) {
+            if (!strcmp(mp, "ufcs") || !strcmp(mp, "pps")) {
+                snprintf(out, n, "%s", mp);
+                return 0;
+            }
+            snprintf(g_uf_why, sizeof g_uf_why, "mms:%s", mp);
+            return -1;
+        }
+        if (online > 1) {
+            snprintf(g_uf_why, sizeof g_uf_why, "mms 同时在线 %s", ml);
+            return -1;
+        }
+    }
 
-static const char *vote_name(const char *proto)
-{
-    if (!strcmp(proto, "ufcs")) return "UFCS";
-    if (!strcmp(proto, "pps")) return "PPS";
-    return proto;
-}
-
-static int vote_node_path(const char *proto, char *out, size_t n)
-{
-    if (!strcmp(proto, "ufcs")) { snprintf(out, n, "%s/UFCS_CURR", g_votable); return 0; }
-    if (!strcmp(proto, "pps"))  { snprintf(out, n, "%s/PPS_CURR", g_votable); return 0; }
-    return -1;
-}
-
-static int vote_proto(char *out, size_t n)
-{
     long tech = -1, vooc = -1;
     char p[MAXPATH + 64];
     if (oplus_num("charge_technology", &tech) == 0 && tech >= 1 && tech <= 13) {
-        snprintf(g_vote_why, sizeof g_vote_why, "当前协议为 VOOC(tech=%ld)", tech);
+        snprintf(g_uf_why, sizeof g_uf_why, "VOOC(tech=%ld)", tech);
         return -1;
     }
 
@@ -2449,303 +2458,304 @@ static int vote_proto(char *out, size_t n)
         char b[64] = "";
         if (read_line(cands[i], b, sizeof b) < 0 || !b[0]) continue;
         b[strcspn(b, "\r\n")] = 0;
-        if (ao + strlen(b) + 2 < sizeof all) {
+        if (ao + strlen(b) + 2 < sizeof all)
             ao += (size_t)snprintf(all + ao, sizeof all - ao, "%s%s", ao ? " " : "", b);
-        }
     }
     if (strcasestr(all, "vooc") || strcasestr(all, "dart") || strcasestr(all, "flash")) {
-        snprintf(g_vote_why, sizeof g_vote_why, "当前协议为私有快充");
+        snprintf(g_uf_why, sizeof g_uf_why, "私有快充");
         return -1;
     }
     if (oplus_num("voocchg_ing", &vooc) == 0 && vooc == 1) {
-        snprintf(g_vote_why, sizeof g_vote_why, "voocchg_ing=1");
+        snprintf(g_uf_why, sizeof g_uf_why, "voocchg_ing=1");
         return -1;
     }
     if (g_oplus_usb[0]) {
         snprintf(p, sizeof p, "%s/voocchg_ing", g_oplus_usb);
         if (path_num(p, &vooc) == 0 && vooc == 1) {
-            snprintf(g_vote_why, sizeof g_vote_why, "voocchg_ing=1");
+            snprintf(g_uf_why, sizeof g_uf_why, "voocchg_ing=1");
             return -1;
         }
     }
     if (strcasestr(all, "pps"))  { snprintf(out, n, "pps");  return 0; }
     if (strcasestr(all, "ufcs")) { snprintf(out, n, "ufcs"); return 0; }
-    snprintf(g_vote_why, sizeof g_vote_why, "当前协议不支持投票（%s）", all[0] ? all : "unknown");
+    snprintf(g_uf_why, sizeof g_uf_why, "%s", all[0] ? all : "unknown");
     return -1;
 }
 
-static int vote_online(const char *proto)
+/* 节点定位：先试常见名，再按关键字模糊扫描 votable 目录 */
+static int uf_locate(const char *proto, char *out, size_t n)
 {
-    char p1[MAXPATH + 48], p2[MAXPATH + 48];
-    snprintf(p1, sizeof p1, "%s/%s/item_id", g_oplus_mms, proto);
-    if (access(p1, F_OK) != 0) return 0;
-    snprintf(p2, sizeof p2, "%s/%s/data", g_oplus_mms, proto);
-    int v1 = -1, v2 = -1;
-    if (read_int(p1, &v1) < 0 || v1 != 0) return -1;
-    if (read_int(p2, &v2) < 0 || v2 != 1) return -1;
+    const char *up = NULL;
+    if (!strcmp(proto, "ufcs")) up = "UFCS";
+    else if (!strcmp(proto, "pps")) up = "PPS";
+    else return -1;
+
+    char d[MAXPATH + 300], fv[MAXPATH + 320];
+    const char *suf[] = { "_CURR", "", "_curr", NULL };
+    for (int i = 0; suf[i]; i++) {
+        snprintf(d, sizeof d, "%s/%s%s", g_votable, up, suf[i]);
+        snprintf(fv, sizeof fv, "%s/force_val", d);
+        if (access(fv, F_OK) == 0) {
+            snprintf(out, n, "%s", d);
+            return 0;
+        }
+    }
+
+    DIR *dp = opendir(g_votable);
+    if (!dp) return -1;
+    struct dirent *de;
+    while ((de = readdir(dp))) {
+        if (de->d_name[0] == '.') continue;
+        if (!strcasestr(de->d_name, proto)) continue;
+        snprintf(d, sizeof d, "%s/%s", g_votable, de->d_name);
+        snprintf(fv, sizeof fv, "%s/force_val", d);
+        if (access(fv, F_OK) == 0) {
+            snprintf(out, n, "%s", d);
+            closedir(dp);
+            return 0;
+        }
+    }
+    closedir(dp);
+    return -1;
+}
+
+static int uf_read(const char *dir, int *ma, int *is_ua)
+{
+    char fv[MAXPATH + 48];
+    snprintf(fv, sizeof fv, "%s/force_val", dir);
+    int v = -1;
+    if (read_int(fv, &v) < 0 || v < 0) return -1;
+    if (v > 20000) { *is_ua = 1; *ma = v / 1000; }
+    else           { *is_ua = 0; *ma = v; }
     return 0;
 }
 
-static int vote_lease_read(char *proto, size_t pn, int *orig, char *boot, size_t bn)
+static int uf_put(const char *dir, int ma, int is_ua)
 {
-    char line[160] = "";
-    if (read_line(g_vote_lease, line, sizeof line) < 0 || !line[0]) return -1;
-    char p[32] = "", o[32] = "", b[96] = "";
-    int k = sscanf(line, "%31s %31s %95s", p, o, b);
-    if (k < 2) return -1;
+    char fv[MAXPATH + 48], b[32];
+    snprintf(fv, sizeof fv, "%s/force_val", dir);
+    long wv = is_ua ? (long)ma * 1000L : (long)ma;
+    snprintf(b, sizeof b, "%ld\n", wv);
+    return write_str(fv, b);
+}
+
+static int uf_active_bit(const char *dir)
+{
+    char fa[MAXPATH + 48];
+    snprintf(fa, sizeof fa, "%s/force_active", dir);
+    int v = -1;
+    return (read_int(fa, &v) == 0 && v == 1) ? 1 : 0;
+}
+
+static int uf_batt_mv(int *mv)
+{
+    const char *rels[] = { "battery/voltage_now", "bms/voltage_now", NULL };
+    for (int i = 0; rels[i]; i++) {
+        char p[MAXPATH + 64];
+        long v = -1;
+        snprintf(p, sizeof p, "%s/%s", g_ps, rels[i]);
+        if (path_num(p, &v) < 0 || v <= 0) continue;
+        v = uv_norm(v) / 1000;
+        if (v >= 6000 && v <= 10000) v /= 2;
+        if (v >= 2500 && v <= 5000) { *mv = (int)v; return 0; }
+    }
+    return -1;
+}
+
+/* 比例步进：死区 ±80mV，步长 err/2 限幅 [-800, +400]，总量程 [1000, 6000] */
+static int uf_next(int ma, int mv)
+{
+    int err = g_c.ufcs_mv - mv;
+    if (err >= -80 && err <= 80) return ma;
+    int raw = err / 2;
+    if (raw > 400) raw = 400;
+    if (raw < -800) raw = -800;
+    int res = ma + raw;
+    if (res < 1000) res = 1000;
+    if (res > 6000) res = 6000;
+    return res;
+}
+
+static void uf_cool(void)
+{
+    char b[32];
+    snprintf(b, sizeof b, "%ld\n", uf_now_s());
+    write_str(g_uf_cool, b);
+}
+
+static int uf_cool_ok(void)
+{
+    if (access(g_uf_cool, F_OK) != 0) return 1;
+    char b[32] = "";
+    if (read_line(g_uf_cool, b, sizeof b) < 0 || !b[0]) return 1;
+    for (int i = 0; b[i]; i++) if (b[i] < '0' || b[i] > '9') return 1;
+    long t = atol(b), now = uf_now_s();
+    return (now - t >= 300) ? 1 : 0;
+}
+
+static int uf_lease_read(char *proto, size_t pn, int *orig)
+{
+    char line[128] = "", p[32] = "", o[32] = "";
+    if (read_line(g_uf_lease, line, sizeof line) < 0 || !line[0]) return -1;
+    if (sscanf(line, "%31s %31s", p, o) < 2) return -1;
     if (strcmp(p, "ufcs") && strcmp(p, "pps")) return -1;
     for (int i = 0; o[i]; i++) if (o[i] < '0' || o[i] > '9') return -1;
     snprintf(proto, pn, "%s", p);
     *orig = atoi(o);
-    snprintf(boot, bn, "%s", k >= 3 ? b : "");
     return 0;
 }
 
-static void vote_lease_write(const char *proto, int orig, const char *boot)
+static void uf_release(const char *reason)
 {
-    char b[160];
-    snprintf(b, sizeof b, "%s %d %s\n", proto, orig, boot);
-    write_str(g_vote_lease, b);
-}
-
-static int vote_unsafe(void)
-{
-    if (access(g_vote_hold, F_OK) == 0) return 1;
-    if (access(g_vote_cool, F_OK) == 0) {
-        char cb[32] = "";
-        if (read_line(g_vote_cool, cb, sizeof cb) == 0 && cb[0]) {
-            long until = atol(cb);
-            if (until > 0 && vote_now_s() < until) return 1;
-        }
-        unlink(g_vote_cool);
+    char proto[16] = "", node[MAXPATH + 300], fa[MAXPATH + 320];
+    int orig = 0;
+    if (access(g_uf_lease, F_OK) != 0) {
+        g_uf_on = 0;
+        g_uf_ma = 0;
+        return;
     }
-    return 0;
+    if (uf_lease_read(proto, sizeof proto, &orig) < 0)
+        snprintf(proto, sizeof proto, "ufcs");
+    if (uf_locate(proto, node, sizeof node) == 0) {
+        snprintf(fa, sizeof fa, "%s/force_active", node);
+        /* 先关 active 再写回原值，避免被仲裁弹回 */
+        write_str(fa, "0\n");
+        if (orig > 0) {
+            int cur = 0, is_ua = 0;
+            if (uf_read(node, &cur, &is_ua) == 0 && cur > orig)
+                uf_put(node, orig, is_ua);
+        }
+    }
+    unlink(g_uf_lease);
+    unlink(g_uf_state);
+    g_uf_on = 0;
+    g_uf_proto[0] = 0;
+    g_uf_ma = 0;
+    if (reason && *reason) log_msg("I", "charge", "UFCS 交还：%s", reason);
 }
 
-static int vote_apply(const char *proto)
+static int uf_engage(const char *proto)
 {
-    char node[MAXPATH + 32], fv[MAXPATH + 48], fa[MAXPATH + 48];
-    if (vote_node_path(proto, node, sizeof node) < 0) return -1;
+    char node[MAXPATH + 300], fv[MAXPATH + 320], fa[MAXPATH + 320];
+    if (uf_locate(proto, node, sizeof node) < 0) return -1;
     snprintf(fv, sizeof fv, "%s/force_val", node);
     snprintf(fa, sizeof fa, "%s/force_active", node);
-    if (access(fv, F_OK) != 0) {
-        snprintf(g_vote_why, sizeof g_vote_why, "节点不存在（%s）", node);
-        return -1;
-    }
-    if (access(fv, W_OK) != 0) {
-        snprintf(g_vote_why, sizeof g_vote_why, "force_val 只读");
-        return -1;
-    }
-    int orig = 0;
-    if (read_int(fv, &orig) < 0) {
-        snprintf(g_vote_why, sizeof g_vote_why, "读不到 force_val");
-        return -1;
-    }
-    if (orig < 0) orig = 0;
+    if (access(fv, W_OK) != 0) return -1;
 
-    int ma = g_c.vote_init;
-    int maxv = vote_max_for(proto);
-    if (ma > maxv) ma = maxv;
+    int orig = 0, is_ua = 0;
+    if (uf_read(node, &orig, &is_ua) < 0) orig = 0;
+    int ma = orig >= 800 ? orig : 1200;
 
-    char mab[24], origb[24];
-    snprintf(mab, sizeof mab, "%d", ma);
-    snprintf(origb, sizeof origb, "%d", orig);
-
-    if (write_str(fv, mab) < 0) {
-        snprintf(g_vote_why, sizeof g_vote_why, "写 force_val 失败");
+    if (uf_put(node, ma, is_ua) < 0) {
+        write_str(g_uf_hold, "1\n");
+        log_msg("W", "charge", "UFCS 节点写不进，本次开机不再尝试");
         return -1;
     }
-    if (write_str(fa, "1") < 0) {
-        write_str(fv, origb);
-        snprintf(g_vote_why, sizeof g_vote_why, "force_active 不可写（内核未开放 override）");
+    int rma = -1, rua = is_ua;
+    if (uf_read(node, &rma, &rua) < 0 || rma != ma) {
+        if (orig > 0) uf_put(node, orig, is_ua);
+        write_str(g_uf_hold, "1\n");
+        log_msg("W", "charge", "UFCS force_val 回读不一致，本次开机不再尝试");
         return -1;
     }
-    int rv = -1, ra = -1;
-    if (read_int(fv, &rv) < 0 || rv != ma) {
-        write_str(fa, "0");
-        write_str(fv, origb);
-        snprintf(g_vote_why, sizeof g_vote_why, "force_val 回读不一致");
-        return -1;
-    }
-    if (read_int(fa, &ra) < 0 || ra != 1) {
-        snprintf(g_vote_why, sizeof g_vote_why, "force_active 回读不是 1");
-        return -1;
-    }
-
-    char bid[96];
-    read_boot_id(bid, sizeof bid);
-    vote_lease_write(proto, orig, bid);
-    g_vote_on = 1;
-    snprintf(g_vote_proto, sizeof g_vote_proto, "%s", proto);
-    g_vote_ma = ma;
-    g_vote_at = vote_now_s();
-    g_vote_why[0] = 0;
-    log_msg("I", "vote", "已接管 %s 电流投票：%dmA（原值 %d）", vote_name(proto), ma, orig);
-    return 0;
-}
-
-static void vote_release(const char *reason)
-{
-    char proto[16] = "", bid[96] = "", node[MAXPATH + 32], fv[MAXPATH + 48], fa[MAXPATH + 48];
-    int orig = 0;
-    if (vote_lease_read(proto, sizeof proto, &orig, bid, sizeof bid) < 0) {
-        g_vote_on = 0;
-        unlink(g_vote_lease);
-        return;
-    }
-    if (vote_node_path(proto, node, sizeof node) == 0) {
-        snprintf(fa, sizeof fa, "%s/force_active", node);
-        snprintf(fv, sizeof fv, "%s/force_val", node);
-        if (access(fa, F_OK) == 0) {
-            int cur = -1;
-            int have = (read_int(fv, &cur) == 0);
-            write_str(fa, "0");
-            if (orig > 0 && (!have || cur != orig)) {
-                char origb[24];
-                snprintf(origb, sizeof origb, "%d", orig);
-                write_str(fv, origb);
-            }
+    if (access(fa, F_OK) == 0) {
+        if (write_str(fa, "1\n") < 0 || !uf_active_bit(node)) {
+            write_str(fa, "0\n");
+            if (orig > 0) uf_put(node, orig, is_ua);
+            write_str(g_uf_hold, "1\n");
+            log_msg("W", "charge", "UFCS force_active 不可写或未生效，本次开机不再尝试");
+            return -1;
         }
     }
-    unlink(g_vote_lease);
-    if (g_vote_on) {
-        log_msg("I", "vote", "已交还 %s 电流投票%s%s%s", vote_name(proto),
-                (reason && *reason) ? "（" : "", (reason && *reason) ? reason : "",
-                (reason && *reason) ? "）" : "");
-    }
-    g_vote_on = 0;
-    g_vote_proto[0] = 0;
-    g_vote_ma = 0;
-}
 
-static void vote_recover(void)
-{
-    char proto[16] = "", lbid[96] = "", cbid[96] = "";
-    int orig = 0;
-    if (vote_lease_read(proto, sizeof proto, &orig, lbid, sizeof lbid) < 0) {
-        unlink(g_vote_lease);
-        return;
-    }
-    read_boot_id(cbid, sizeof cbid);
-    if (strcmp(lbid, cbid) != 0) {
-        unlink(g_vote_lease);
-        return;
-    }
-    vote_release("清理上次残留");
-}
-
-static int vote_adjust(void)
-{
-    char node[MAXPATH + 32], fv[MAXPATH + 48];
-    if (vote_node_path(g_vote_proto, node, sizeof node) < 0) return -1;
-    snprintf(fv, sizeof fv, "%s/force_val", node);
-
-    long v = -1;
-    if (ps_num("voltage_now", &v) < 0) {
-        snprintf(g_vote_why, sizeof g_vote_why, "读不到电池电压");
-        return -1;
-    }
-    if (v > 100000) v /= 1000;
-    if (v >= 6000 && v <= 10000) v /= 2;
-    if (v < 3000 || v > 5000) {
-        snprintf(g_vote_why, sizeof g_vote_why, "电压 %ldmV 不在充电区间", v);
-        return -1;
-    }
-
-    long now = vote_now_s();
-    if (now - g_vote_at < 3) return 0;
-
-    int maxv = vote_max_for(g_vote_proto);
-    int tgt = g_vote_ma;
-    if (v > g_c.vote_mv) {
-        tgt -= g_c.vote_step;
-        if (tgt < 1000) tgt = 1000;
-    } else if (v < g_c.vote_mv - 200 && tgt < maxv) {
-        tgt += g_c.vote_step;
-        if (tgt > maxv) tgt = maxv;
-    } else {
-        return 0;
-    }
-    if (tgt == g_vote_ma) return 0;
-
-    char tb[24];
-    snprintf(tb, sizeof tb, "%d", tgt);
-    if (write_str(fv, tb) < 0) {
-        snprintf(g_vote_why, sizeof g_vote_why, "写 force_val 失败");
-        return -1;
-    }
-    int rv = -1;
-    if (read_int(fv, &rv) < 0 || rv != tgt) {
-        snprintf(g_vote_why, sizeof g_vote_why, "force_val 回读不一致");
-        return -1;
-    }
-    g_vote_ma = tgt;
-    g_vote_at = now;
+    char lb[64], sb[64];
+    snprintf(lb, sizeof lb, "%s %d\n", proto, orig);
+    write_str(g_uf_lease, lb);
+    g_uf_on = 1;
+    snprintf(g_uf_proto, sizeof g_uf_proto, "%s", proto);
+    g_uf_ma = ma;
+    g_uf_ua = is_ua;
+    snprintf(sb, sizeof sb, "%s %d %d\n", proto, g_uf_ma, g_c.ufcs_mv);
+    write_str(g_uf_state, sb);
+    log_msg("I", "charge", "UFCS 接管：协议=%s 起点=%dmA 目标=%dmV", proto, g_uf_ma, g_c.ufcs_mv);
     return 0;
 }
 
-static void vote_tick(void)
+static void uf_recover(void)
 {
-    if (!strcmp(g_c.vote_mode, "off")) {
-        if (access(g_vote_lease, F_OK) == 0) vote_release("开关关闭");
-        g_vote_on = 0;
-        return;
-    }
-    if (vote_unsafe()) {
-        if (access(g_vote_lease, F_OK) == 0) vote_release(g_vote_why[0] ? g_vote_why : "暂停");
-        return;
-    }
-    int bt = batt_temp_ps();
-    if (bt >= 42) {
-        if (access(g_vote_lease, F_OK) == 0) vote_release("电池到熔断线");
-        char cb[32];
-        snprintf(cb, sizeof cb, "%ld\n", vote_now_s() + 300);
-        write_str(g_vote_cool, cb);
-        return;
-    }
-    if (!strcmp(g_c.vote_mode, "screen") && !g_screen_on) {
-        if (access(g_vote_lease, F_OK) == 0) vote_release("息屏交还");
-        return;
-    }
-    char st[32];
-    batt_status(st, sizeof st);
-    if (strcmp(st, "Charging") != 0) {
-        if (access(g_vote_lease, F_OK) == 0) vote_release("未在充电");
-        return;
-    }
+    unlink(g_uf_hold);
+    if (access(g_uf_lease, F_OK) == 0) uf_release("启动自检");
+}
+
+static void uf_tick(void)
+{
     char proto[16] = "";
-    if (vote_proto(proto, sizeof proto) < 0) {
-        if (access(g_vote_lease, F_OK) == 0) vote_release(g_vote_why);
-        return;
-    }
-    if (vote_online(proto) < 0) {
-        if (access(g_vote_lease, F_OK) == 0) vote_release("协议已离线");
-        return;
-    }
-    if (!g_vote_on || strcmp(g_vote_proto, proto) != 0 || access(g_vote_lease, F_OK) != 0) {
-        if (access(g_vote_lease, F_OK) == 0) vote_release("协议切换");
-        if (vote_apply(proto) < 0) {
-            log_msg("W", "vote", "无法接管 %s（%s），本次开机不再尝试",
-                    vote_name(proto), g_vote_why[0] ? g_vote_why : "未知");
-            write_str(g_vote_hold, "hard\n");
-        }
-        return;
-    }
+    int prc = uf_proto(proto, sizeof proto);
 
-    char node[MAXPATH + 32], fa[MAXPATH + 48];
-    if (vote_node_path(proto, node, sizeof node) == 0) {
-        snprintf(fa, sizeof fa, "%s/force_active", node);
-        int fa_v = -1;
-        if (read_int(fa, &fa_v) < 0 || fa_v != 1) {
-            vote_release("系统已收回");
-            write_str(g_vote_hold, "hard\n");
+    if (access(g_uf_lease, F_OK) == 0) {
+        char lp[16] = "", node[MAXPATH + 300], fa[MAXPATH + 320];
+        int orig = 0;
+        if (uf_lease_read(lp, sizeof lp, &orig) < 0) snprintf(lp, sizeof lp, "ufcs");
+        if (!g_c.ufcs_auto) { uf_release("已停用"); return; }
+        if (prc < 0) {
+            char msg[160];
+            snprintf(msg, sizeof msg, "协议转为 %s", g_uf_why[0] ? g_uf_why : "unknown");
+            uf_release(msg);
             return;
         }
+        if (strcmp(lp, proto) != 0) { uf_release("协议切换"); return; }
+        if (!g_screen_on) { uf_release("息屏交还"); return; }
+        g_uf_on = 1;
+        snprintf(g_uf_proto, sizeof g_uf_proto, "%s", proto);
+
+        char st[32];
+        batt_status(st, sizeof st);
+        if (strcmp(st, "Charging") != 0) { uf_release("不在充电"); return; }
+
+        int bt = batt_temp_ps();
+        if (bt >= g_c.ufcs_t) {
+            char msg[48];
+            snprintf(msg, sizeof msg, "电池 %d℃", bt);
+            uf_release(msg);
+            uf_cool();
+            return;
+        }
+        if (uf_locate(proto, node, sizeof node) < 0) { uf_release("节点消失"); return; }
+        snprintf(fa, sizeof fa, "%s/force_active", node);
+        if (access(fa, F_OK) == 0 && !uf_active_bit(node)) {
+            uf_release("系统收回 force_active");
+            return;
+        }
+        if (g_uf_ma < 800) {
+            int cur = 0, is_ua = 0;
+            if (uf_read(node, &cur, &is_ua) == 0 && cur >= 800) { g_uf_ma = cur; g_uf_ua = is_ua; }
+            else g_uf_ma = 1200;
+        }
+        int mv = 0;
+        if (uf_batt_mv(&mv) < 0) return;
+        int nxt = uf_next(g_uf_ma, mv);
+        if (nxt == g_uf_ma) return;
+        int cur = 0, is_ua = g_uf_ua;
+        if (uf_read(node, &cur, &is_ua) == 0) g_uf_ua = is_ua;
+        if (uf_put(node, nxt, is_ua) < 0) { uf_release("票值写不进"); return; }
+        g_uf_ma = nxt;
+        char sb[64];
+        snprintf(sb, sizeof sb, "%s %d %d\n", proto, g_uf_ma, mv);
+        write_str(g_uf_state, sb);
+        return;
     }
-    if (vote_adjust() < 0) {
-        if (g_vote_why[0]) log_msg("W", "vote", "调节中止：%s", g_vote_why);
-        vote_release("调节失败");
-    }
+
+    if (!g_c.ufcs_auto) return;
+    if (access(g_uf_hold, F_OK) == 0) return;
+    if (prc < 0) return;
+    if (!g_screen_on) return;
+    char st[32];
+    batt_status(st, sizeof st);
+    if (strcmp(st, "Charging") != 0) return;
+    int bt = batt_temp_ps();
+    if (bt >= g_c.ufcs_t) return;
+    if (!uf_cool_ok()) return;
+    uf_engage(proto);
 }
 
 static void chg_snapshot(int charging)
@@ -3433,7 +3443,7 @@ static void restore_all(void)
     spoof_clear();
     shell_emul(0);
     scr_release();
-    vote_release("守护退出");
+    uf_release("守护退出");
     unlock_restore();
     g_batt_sp_on = 0;
     log_msg("I", "daemon", "收到退出信号，伪装/屏幕/阶梯状态已还原");
@@ -3471,7 +3481,8 @@ static void paths_init(void)
         const char *vt = getenv("SD_VOTABLE");
         if (vt && *vt) snprintf(g_votable, sizeof g_votable, "%s", vt);
         else rp("/proc/oplus-votable", g_votable, sizeof g_votable);
-        const char *mm = getenv("SD_OPLUS_MMS");
+        const char *mm = getenv("SD_MMS");
+        if (!mm || !*mm) mm = getenv("SD_OPLUS_MMS");
         if (mm && *mm) snprintf(g_oplus_mms, sizeof g_oplus_mms, "%s", mm);
         else rp("/sys/class/oplus_mms", g_oplus_mms, sizeof g_oplus_mms);
     }
@@ -3498,9 +3509,10 @@ static void paths_init(void)
     snprintf(g_fcc_norm, sizeof g_fcc_norm, "%s/fcc.norm", g_run);
     snprintf(g_fcc_node, sizeof g_fcc_node, "%s/fcc.node", g_run);
     snprintf(g_unlock_orig, sizeof g_unlock_orig, "%s/unlock.orig", g_run);
-    snprintf(g_vote_lease, sizeof g_vote_lease, "%s/vote.lease", g_data);
-    snprintf(g_vote_hold, sizeof g_vote_hold, "%s/vote.hold", g_run);
-    snprintf(g_vote_cool, sizeof g_vote_cool, "%s/vote.cool", g_run);
+    snprintf(g_uf_lease, sizeof g_uf_lease, "%s/ufcs.lease", g_run);
+    snprintf(g_uf_hold, sizeof g_uf_hold, "%s/ufcs.hold", g_run);
+    snprintf(g_uf_cool, sizeof g_uf_cool, "%s/ufcs.cool", g_run);
+    snprintf(g_uf_state, sizeof g_uf_state, "%s/ufcs.state", g_run);
     snprintf(g_spoof_flag, sizeof g_spoof_flag, "%s/spoof.pending", g_run);
     snprintf(g_sensor, sizeof g_sensor, "%s/sensor", g_run);
     snprintf(g_hb, sizeof g_hb, "%s/hb", g_run);
@@ -3577,7 +3589,7 @@ static int hot_cutoff_check(void)
             g_tl_out[0] = 0;
             g_tl_lim[0] = 0;
             if (scr_active()) scr_release();
-            vote_release("高温保护");
+            uf_release("高温保护");
             unlock_restore();
             if (g_batt_sp_on) batt_sp_off();
             if (g_spoof_ok[SC_CORE] || g_spoof_ok[SC_NONCORE]) {
@@ -3681,8 +3693,8 @@ static int loop_once(int *mode_changed)
     chg_snapshot(charging);
 
     if (!hot_cut) {
+        uf_tick();
         scr_tick();
-        vote_tick();
         unlock_tick();
         spoof_pending();
         batt_sp_guard();
@@ -4100,7 +4112,7 @@ int main(int argc, char **argv)
 
     conf_load();
     lock_acquire();
-    vote_recover();
+    uf_recover();
     curr_prepare();
     zones_scan();
     sync_desc();
@@ -4122,10 +4134,19 @@ int main(int argc, char **argv)
         if (changed) sync_desc();
         if (g_tick_n % 12 == 3) sync_desc();
 
-        struct timespec ts = { sec, 0 };
-        while (!g_stop && !g_reload) {
-            if (nanosleep(&ts, &ts) == 0) break;
-            if (errno != EINTR) break;
+        int left = sec;
+        while (left > 0 && !g_stop && !g_reload) {
+            int step = left > 2 ? 2 : left;
+            struct timespec ts = { step, 0 };
+            while (!g_stop && !g_reload) {
+                if (nanosleep(&ts, &ts) == 0) break;
+                if (errno != EINTR) break;
+            }
+            left -= step;
+            if (left > 0 && !g_stop && !g_reload && !g_hot_cut) {
+                conf_load();
+                uf_tick();
+            }
         }
         if (g_reload) {
             g_reload = 0;
