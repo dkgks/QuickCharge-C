@@ -316,8 +316,9 @@ static void mkdir_p(const char *p)
 static int up_ticks(void)
 {
     char p[MAXPATH], b[64];
-    if (read_line(rp("/proc/uptime", p, sizeof p), b, sizeof b) < 0) return 0;
-    return atoi(b);
+    if (read_line(rp("/proc/uptime", p, sizeof p), b, sizeof b) >= 0) return atoi(b);
+    if (read_line("/proc/uptime", b, sizeof b) >= 0) return atoi(b);
+    return (int)time(NULL);
 }
 
 /* ------------------------------------------------------------------ 配置 */
