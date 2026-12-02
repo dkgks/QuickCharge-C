@@ -987,17 +987,66 @@ static int shell_reads(shell_reads_t *r)
     return 0;
 }
 
+static int shell_proc_temp(int *out_c)
+{
+    FILE *f = fopen(g_shellproc, "r");
+    if (!f) return -1;
+    char line[256];
+    int found = 0, mx = -1000;
+    while (fgets(line, sizeof line, f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        char *e = p + strlen(p);
+        while (e > p && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+        if (!*p) continue;
+
+        const char *val = p;
+        char *col = strrchr(p, ':');
+        if (col) {
+            val = col + 1;
+            while (*val == ' ' || *val == '\t') val++;
+        } else {
+            char *sp = NULL;
+            for (char *q = p; *q; q++) {
+                if (*q == ' ' || *q == '\t') sp = q;
+            }
+            if (sp) val = sp + 1;
+        }
+        int v = temp_norm(val);
+        if (v < 1 || v > 150) continue;
+        if (!found || v > mx) mx = v;
+        found = 1;
+    }
+    fclose(f);
+    if (!found) return -1;
+    if (out_c) *out_c = mx;
+    return 0;
+}
+
 static int shell_verify(int want, int *max_out)
 {
     shell_reads_t r;
-    if (shell_reads(&r) < 0) {
+    int has_z = (shell_reads(&r) == 0);
+    int pt = -1000;
+    int has_p = (shell_proc_temp(&pt) == 0);
+    if (!has_z && !has_p) {
         if (max_out) *max_out = -1000;
         return -1;
     }
-    if (max_out) *max_out = r.max;
-    int diff = r.max - want;
-    if (diff < 0) diff = -diff;
-    return diff <= 2 ? 0 : -1;
+    int mx = has_z ? r.max : pt;
+    if (has_p && pt > mx) mx = pt;
+    if (max_out) *max_out = mx;
+    if (has_z) {
+        int diff = r.max - want;
+        if (diff < 0) diff = -diff;
+        if (diff > 2) return -1;
+    }
+    if (has_p) {
+        int diff = pt - want;
+        if (diff < 0) diff = -diff;
+        if (diff > 2) return -1;
+    }
+    return 0;
 }
 
 static const char *shell_fmt_canon(const char *s)
@@ -1070,14 +1119,8 @@ static int shell_fmt_detect(char *out, size_t n)
     return 0;
 }
 
-static int shell_proc_write(int ms)
+static int shell_proc_write_fmt(const char *fmt, int ms)
 {
-    if (ms <= 0) return 0;
-    if (access(g_shellproc, F_OK) != 0) return 0;
-    char fmt[16];
-    shell_fmt_detect(fmt, sizeof fmt);
-    if (access(g_shellproc, W_OK) != 0) return 0;
-
     int ps = 0;
     if (!strcmp(fmt, "name")) {
         static const char *names[] = { "shell_front", "shell_frame", "shell_back", NULL };
@@ -1095,6 +1138,57 @@ static int shell_proc_write(int ms)
             char b[32];
             snprintf(b, sizeof b, "%d %d\n", t, ms);
             if (write_str(g_shellproc, b) == 0) ps = 1;
+        }
+    }
+    return ps;
+}
+
+static int shell_proc_write(int ms)
+{
+    if (ms <= 0) return 0;
+    if (access(g_shellproc, F_OK) != 0) return 0;
+    char fmt[16];
+    shell_fmt_detect(fmt, sizeof fmt);
+    if (access(g_shellproc, W_OK) != 0) return 0;
+
+    int want = ms / 1000;
+    int ps = shell_proc_write_fmt(fmt, ms);
+    int pt = -1000, prev_pt = -1000;
+    int have_pt = (shell_proc_temp(&pt) == 0);
+    if (have_pt) prev_pt = pt;
+    int diff = have_pt ? (pt - want) : 0;
+    if (diff < 0) diff = -diff;
+    if (ps && (!have_pt || diff <= 2)) return 1;
+
+    const char *alts[2];
+    if (!strcmp(fmt, "plain")) { alts[0] = "idx";  alts[1] = "name"; }
+    else if (!strcmp(fmt, "name")) { alts[0] = "idx";  alts[1] = "plain"; }
+    else { alts[0] = "name"; alts[1] = "plain"; }
+
+    for (int i = 0; i < 2; i++) {
+        const char *alt = alts[i];
+        int aps = shell_proc_write_fmt(alt, ms);
+        if (!aps) continue;
+        ps = 1;
+        int apt = -1000;
+        int ahave = (shell_proc_temp(&apt) == 0);
+        int ad = ahave ? (apt - want) : 0;
+        if (ad < 0) ad = -ad;
+        if (!ahave || ad <= 2) {
+            snprintf(g_shell_fmt, sizeof g_shell_fmt, "%s", alt);
+            {
+                char fb[24];
+                snprintf(fb, sizeof fb, "%s\n", g_shell_fmt);
+                write_str(g_shell_fmt_path, fb);
+            }
+            if (have_pt) {
+                log_msg("I", "thermal", "/proc/shell-temp 格式 %s 写入未生效(回读 %d℃)，自动切换为 %s",
+                        fmt, prev_pt, g_shell_fmt);
+            } else {
+                log_msg("I", "thermal", "/proc/shell-temp 格式 %s 写入被拒，自动切换为 %s",
+                        fmt, g_shell_fmt);
+            }
+            return 1;
         }
     }
     return ps;

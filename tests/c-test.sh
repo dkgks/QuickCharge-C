@@ -995,6 +995,23 @@ nhas "log_level=0：抑制 I 日志" "I \[" "$L"
 nhas "log_level=0：抑制 W 日志" "W \[" "$L"
 nhas "log_level=0：抑制 D 日志" "D \[" "$L"
 
+echo "[30] /proc/shell-temp 无换行回读校验与漂移重抓"
+setup
+state static 25
+printf '25000\n' >"$(z thermal_zone1)/temp"
+printf '39329' >"$ROOT/proc/shell-temp"
+screen_on
+daemon_start
+sleep 6
+has "初始压住后 shell.state ok=1" "ok=1 why=ok " "$BASE/data/run/shell.state"
+chk "初始写入 /proc/shell-temp=25000" "$(cat "$ROOT/proc/shell-temp")" "25000"
+# 保持 thermal_zone1=25000 不变，仅让 /proc/shell-temp 漂移回 39329（无换行），验证能跳出快路径重抓
+printf '39329' >"$ROOT/proc/shell-temp"
+sleep 7
+chk "检测到 /proc/shell-temp 漂移后重写回 25000" "$(cat "$ROOT/proc/shell-temp")" "25000"
+has "漂移重抓后 shell.state 保持 ok=1" "ok=1 why=ok " "$BASE/data/run/shell.state"
+daemon_stop
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

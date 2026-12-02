@@ -2009,34 +2009,121 @@ sd_shell_fmt_detect() {
 }
 
 
-sd_shell_proc_write() {
-    local ms="$1" i=0
-    [ -e "$SD_SHELL_TEMP" ] || return 1
-    case "${_sd_sh_fmt:-none}" in
+sd_shell_proc_temp() {
+    local line="" val="" mx="" v=""
+    _sd_rv=""
+    [ -r "$SD_SHELL_TEMP" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%"$SD_CR"}
+        while :; do case "$line" in " "*|"	"*) line=${line#?} ;; *) break ;; esac; done
+        while :; do case "$line" in *" "|*"	") line=${line%?} ;; *) break ;; esac; done
+        [ -n "$line" ] || continue
+        case "$line" in
+            *:*)
+                val=${line##*:}
+                while :; do case "$val" in " "*|"	"*) val=${val#?} ;; *) break ;; esac; done
+                ;;
+            *' '*|*'	'*)
+                val=${line##*[ 	]} ;;
+            *)
+                val=$line ;;
+        esac
+        sd_temp_norm "$val" || continue
+        v=$_sd_rv
+        [ "$v" -ge 1 ] && [ "$v" -le 150 ] || continue
+        if [ -z "$mx" ] || [ "$v" -gt "$mx" ]; then mx=$v; fi
+    done <"$SD_SHELL_TEMP" 2>/dev/null
+    [ -n "$mx" ] || return 1
+    _sd_rv=$mx
+    return 0
+}
+
+sd_shell_proc_write_fmt() {
+    local fmt="$1" ms="$2" i=0 wrote=0
+    case "$fmt" in
         idx|none)
             while [ "$i" -lt 10 ]; do
-                printf '%s %s\n' "$i" "$ms" >"$SD_SHELL_TEMP" 2>/dev/null || return 1
+                printf '%s %s\n' "$i" "$ms" >"$SD_SHELL_TEMP" 2>/dev/null && wrote=1
                 i=$((i + 1))
             done
-            return 0 ;;
+            [ "$wrote" = 1 ] ;;
         name)
             for i in shell_front shell_frame shell_back; do
-                printf '%s:%s\n' "$i" "$ms" >"$SD_SHELL_TEMP" 2>/dev/null || return 1
+                printf '%s:%s\n' "$i" "$ms" >"$SD_SHELL_TEMP" 2>/dev/null && wrote=1
             done
-            return 0 ;;
+            [ "$wrote" = 1 ] ;;
         *)
-            printf '%s\n' "$ms" >"$SD_SHELL_TEMP" 2>/dev/null || return 1
-            return 0 ;;
+            printf '%s\n' "$ms" >"$SD_SHELL_TEMP" 2>/dev/null ;;
     esac
 }
 
+sd_shell_proc_write() {
+    local ms="$1" fmt="${_sd_sh_fmt:-none}" want=$((ms / 1000))
+    local ps=0 have_pt=0 pt="" prev_pt="" d=0 alts="" alt="" aps=0 apt="" ahave=0 ad=0
+    [ -e "$SD_SHELL_TEMP" ] || return 1
+    sd_shell_proc_write_fmt "$fmt" "$ms" && ps=1
+    if sd_shell_proc_temp; then
+        have_pt=1
+        pt=$_sd_rv
+        prev_pt=$pt
+        d=$((pt - want)); [ "$d" -lt 0 ] && d=$((-d))
+    fi
+    if [ "$ps" = 1 ] && { [ "$have_pt" = 0 ] || [ "$d" -le 2 ]; }; then
+        return 0
+    fi
+    case "$fmt" in
+        plain) alts="idx name" ;;
+        name)  alts="idx plain" ;;
+        *)     alts="name plain" ;;
+    esac
+    for alt in $alts; do
+        aps=0; ahave=0; apt=""
+        sd_shell_proc_write_fmt "$alt" "$ms" && aps=1
+        [ "$aps" = 1 ] || continue
+        ps=1
+        if sd_shell_proc_temp; then
+            ahave=1
+            apt=$_sd_rv
+            ad=$((apt - want)); [ "$ad" -lt 0 ] && ad=$((-ad))
+        fi
+        if [ "$ahave" = 0 ] || [ "$ad" -le 2 ]; then
+            _sd_sh_fmt=$alt
+            [ -d "$SD_RUN" ] || mkdir -p "$SD_RUN" 2>/dev/null
+            printf '%s\n' "$_sd_sh_fmt" >"$SD_RUN/shell.fmt" 2>/dev/null
+            if [ -n "$prev_pt" ]; then
+                sd_info thermal "/proc/shell-temp 格式 $fmt 写入未生效(回读 ${prev_pt}℃)，自动切换为 $_sd_sh_fmt"
+            else
+                sd_info thermal "/proc/shell-temp 格式 $fmt 写入被拒，自动切换为 $_sd_sh_fmt"
+            fi
+            return 0
+        fi
+    done
+    [ "$ps" = 1 ]
+}
+
 sd_shell_verify() {
-    local want="$1" got d
-    sd_shell_reads || return 1
-    got=${_sd_sh_max:-}
-    [ -n "$got" ] || return 1
-    d=$((got - want)); [ "$d" -lt 0 ] && d=$((-d))
-    [ "$d" -le 2 ]
+    local want="$1" has_z=0 has_p=0 zm="" pt="" mx="" d=0 ok=1
+    if sd_shell_reads && [ -n "${_sd_sh_max:-}" ]; then
+        has_z=1
+        zm=$_sd_sh_max
+        mx=$zm
+    fi
+    if sd_shell_proc_temp; then
+        has_p=1
+        pt=$_sd_rv
+        if [ -z "$mx" ] || [ "$pt" -gt "$mx" ]; then mx=$pt; fi
+    fi
+    _sd_sh_max=$mx
+    [ "$has_z" = 1 ] || [ "$has_p" = 1 ] || return 1
+    if [ "$has_z" = 1 ]; then
+        d=$((zm - want)); [ "$d" -lt 0 ] && d=$((-d))
+        [ "$d" -le 2 ] || ok=0
+    fi
+    if [ "$has_p" = 1 ]; then
+        d=$((pt - want)); [ "$d" -lt 0 ] && d=$((-d))
+        [ "$d" -le 2 ] || ok=0
+    fi
+    [ "$ok" = 1 ]
 }
 
 sd_shell_state_put() {

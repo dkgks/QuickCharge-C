@@ -209,6 +209,49 @@ run_qc 'sd_shell_apply 0'
 chk "归零不写 proc/shell-temp" "$(tr -d ' \r\n' <"$ROOT/proc/shell-temp")" "38000"
 chk "归零 emul_temp 写 0" "$(tr -d ' \r\n' <"$ROOT/zones/thermal_zone0/emul_temp")" "0"
 
+echo "[6b] /proc/shell-temp 无换行读取、回读校验与 plain->idx 自动回退"
+setup
+printf '39329' >"$ROOT/proc/shell-temp"
+chk "无换行读取 39329 -> 39" "$(run_qc 'sd_shell_proc_temp && printf "%s" "$_sd_rv"')" "39"
+printf '0 25000\n1 26000\n' >"$ROOT/proc/shell-temp"
+chk "idx 多行读取取最大值 26" "$(run_qc 'sd_shell_proc_temp && printf "%s" "$_sd_rv"')" "26"
+printf 'shell_back:28000\n' >"$ROOT/proc/shell-temp"
+chk "name 格式读取 28" "$(run_qc 'sd_shell_proc_temp && printf "%s" "$_sd_rv"')" "28"
+
+setup
+mkz thermal_zone0 shell_back 25000 0
+printf '39329' >"$ROOT/proc/shell-temp"
+out=$(run_qc 'sd_shell_reads >/dev/null; sd_shell_verify 25 && echo ok || echo "fail:${_sd_sh_max:-?}"')
+chk "emul=25 但 proc/shell-temp=39329 判校验失败" "$out" "fail:39"
+
+setup
+mkz thermal_zone0 shell_back 25000 0
+printf '39329' >"$ROOT/proc/shell-temp"
+run_qc '
+    sd_shell_proc_write_fmt() {
+        local fmt="$1" ms="$2" i=0
+        case "$fmt" in
+            plain) return 0 ;;   # 模拟 RMX5200 内核忽略 plain 写入（节点保持 39329）
+            idx|none)
+                while [ "$i" -lt 10 ]; do
+                    printf "%s %s\n" "$i" "$ms" >"$SD_SHELL_TEMP" 2>/dev/null
+                    i=$((i + 1))
+                done
+                return 0 ;;
+            name)
+                printf "shell_back:%s\n" "$ms" >"$SD_SHELL_TEMP" 2>/dev/null ;;
+        esac
+    }
+    sd_shell_apply 25
+'
+chk "plain 写入无效自动切换 shell.fmt 为 idx" "$(tr -d ' \r\n' <"$BASE/data/run/shell.fmt")" "idx"
+chk "自动切 idx 后写入 9 25000" "$(tr -d '\r\n' <"$ROOT/proc/shell-temp")" "9 25000"
+st=$(tr -d '\r\n' <"$BASE/data/run/shell.state")
+echo "$st" | grep -q 'ok=1' && echo "$st" | grep -q 'fmt=idx' \
+    && ok "切换 idx 后 shell.state ok=1 fmt=idx" || bad "切换 idx 后状态错: $st"
+grep -q '自动切换为 idx' "$BASE/data/log.txt" 2>/dev/null \
+    && ok "日志记录 plain -> idx 自动切换" || bad "日志未记录切换"
+
 echo "[7] 壳温三路识别与回读校验 (<=2℃ 容差)"
 setup
 mkz thermal_zone0 shell_back 38000 0
