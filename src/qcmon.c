@@ -3578,13 +3578,18 @@ static void sync_desc(void)
     if (!f) return;
     char line[MAXLINE], buf[8192];
     size_t o = 0;
+    int seen_desc = 0, ends_nl = 1;
     while (fgets(line, sizeof line, f)) {
+        size_t ll = strlen(line);
         int n;
+        ends_nl = (ll > 0 && line[ll - 1] == '\n');
         if (!strncmp(line, "description=", 12)) {
-            char *e = line + strlen(line);
+            char *e = line + ll;
             while (e > line && (e[-1] == '\n' || e[-1] == '\r')) *--e = 0;
             snprintf(cur, sizeof cur, "%s", line + 12);
             n = snprintf(buf + o, sizeof buf - o, "description=%s\n", want);
+            seen_desc = 1;
+            ends_nl = 1;
         } else {
             n = snprintf(buf + o, sizeof buf - o, "%s", line);
         }
@@ -3592,11 +3597,18 @@ static void sync_desc(void)
         o += (size_t)n;
     }
     fclose(f);
-    if (!strcmp(cur, want)) return;
+    if (o == 0) return;
+    if (!seen_desc) {
+        int n = snprintf(buf + o, sizeof buf - o, "%sdescription=%s\n", ends_nl ? "" : "\n", want);
+        if (n < 0 || (size_t)n >= sizeof buf - o) return;
+        o += (size_t)n;
+    }
+    if (seen_desc && !strcmp(cur, want)) return;
 
     char tmp[MAXPATH + 48];
     snprintf(tmp, sizeof tmp, "%s.t.%d", prop, (int)getpid());
     if (write_str(tmp, buf) < 0) return;
+    chmod(tmp, 0644);
     if (rename(tmp, prop) < 0) unlink(tmp);
 }
 

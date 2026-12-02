@@ -394,6 +394,63 @@ else
     ok "battery_limit 配置项已删除"
 fi
 
+echo "[13] module.prop NUL 检测防误杀与损坏保护"
+setup
+mkdir -p "$BASE/mod"
+cat >"$BASE/mod/module.prop" <<'EOF'
+id=quickcharge
+name=Quick Charge
+version=3.1.25-c
+versionCode=3012500
+channel=c
+author=Xiaohao
+description=QC·欧加真温控与充电改写
+EOF
+out=$(run_qc 'MODDIR="'"$BASE/mod"'"; sd_prop_has_nul "$MODDIR/module.prop" && echo nul || echo clean; sd_prop_fix "$MODDIR/module.prop"')
+chk "含大量字符 0 的 UTF-8 module.prop 不误判为 NUL" "$out" "clean"
+[ ! -e "$BASE/mod/module.prop.utf16.bak" ] && ok "健康 UTF-8 不生成 .utf16.bak" || bad "误生成 .utf16.bak"
+chk "sd_prop_fix 后保留完整 name" "$(run_qc 'sd_prop_get name "'"$BASE/mod/module.prop"'"')" "Quick Charge"
+
+# 真 UTF-16LE（带大量 0x00）应转回并校验键齐全；不可解码含 NUL 文件不得覆盖原件
+if command -v iconv >/dev/null 2>&1; then
+    iconv -f UTF-8 -t UTF-16LE "$BASE/mod/module.prop" >"$BASE/mod/prop.u16"
+    mv -f "$BASE/mod/prop.u16" "$BASE/mod/module.prop"
+    chk "真 UTF-16LE 被检出含 NUL" \
+        "$(run_qc 'sd_prop_has_nul "'"$BASE/mod/module.prop"'" && echo nul || echo clean')" "nul"
+    run_qc 'MODDIR="'"$BASE/mod"'"; sd_prop_fix "$MODDIR/module.prop"'
+    [ -f "$BASE/mod/module.prop.utf16.bak" ] && ok "真 UTF-16LE 转换前保留 .utf16.bak" || bad "缺少 .utf16.bak"
+    chk "真 UTF-16LE 恢复后读出 version=3.1.25-c" \
+        "$(run_qc 'sd_prop_get version "'"$BASE/mod/module.prop"'"')" "3.1.25-c"
+fi
+
+printf 'abc\000def\n' >"$BASE/mod/bad.prop"
+run_qc 'MODDIR="'"$BASE/mod"'"; sd_prop_fix "'"$BASE/mod/bad.prop"'"'
+[ ! -e "$BASE/mod/bad.prop.utf16.bak" ] && grep -q 'abc' "$BASE/mod/bad.prop" 2>/dev/null \
+    && ok "缺 id/name/version 的含 NUL 文件拒绝改写" || bad "无效含 NUL 文件被误覆盖"
+
+# sd_sync_desc 保留全部头字段，且对缺 id/name 文件拒绝写回
+cat >"$BASE/mod/module.prop" <<'EOF'
+id=quickcharge
+name=Quick Charge
+version=3.1.25-c
+versionCode=3012500
+author=Xiaohao
+description=old
+EOF
+run_qc 'MODDIR="'"$BASE/mod"'"; sd_sync_desc'
+grep -q '^id=quickcharge$' "$BASE/mod/module.prop" \
+    && grep -q '^name=Quick Charge$' "$BASE/mod/module.prop" \
+    && grep -q '^version=3\.1\.25-c$' "$BASE/mod/module.prop" \
+    && grep -q '^author=Xiaohao$' "$BASE/mod/module.prop" \
+    && ! grep -q '^description=old$' "$BASE/mod/module.prop" \
+    && grep -q '^description=.' "$BASE/mod/module.prop" \
+    && ok "sd_sync_desc 更新 description 同时保留全部元信息" || bad "sd_sync_desc 破坏了 module.prop: $(cat "$BASE/mod/module.prop")"
+
+printf 'description=only\n' >"$BASE/mod/broken.prop"
+mv -f "$BASE/mod/broken.prop" "$BASE/mod/module.prop"
+run_qc 'MODDIR="'"$BASE/mod"'"; sd_sync_desc'
+chk "缺 id/name 时 sd_sync_desc 拒绝重写" "$(tr -d '\r\n' <"$BASE/mod/module.prop")" "description=only"
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

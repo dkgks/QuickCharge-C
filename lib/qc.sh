@@ -5553,17 +5553,27 @@ sd_desc_text() {
 # 于是显示成 "vBinary file /data/adb/modules/quickcharge/module.prop matches"。
 sd_prop_has_nul() {
     local f="$1"
-    [ -f "$f" ] || return 1
-    [ "$(tr -d '\000' <"$f" 2>/dev/null | wc -c)" -ne "$(wc -c <"$f" 2>/dev/null)" ]
+    [ -s "$f" ] || return 1
+    command -v od >/dev/null 2>&1 || return 1
+    # 用 od 逐字节检测真正的 0x00：Android Toybox tr 不支持 3 位八进制 '\000'，
+    # 会把后面两个 '0' 当字面字符删掉，误把正常 ASCII 数字 '0' 判成 NUL。
+    od -tx1 "$f" 2>/dev/null | awk '{
+        for (i = 2; i <= NF; i++) if ($i == "00") { f = 1; exit }
+    } END { exit (f ? 0 : 1) }'
 }
 
 # 有 NUL 就转回 UTF-8。BOM 有无、大小端都可能，逐个试；iconv 缺失或全失败时
-# 退化成删 NUL（只对纯 ASCII 内容正确）。原文件留一份 .utf16.bak。
+# 退化成删 NUL（用 '\0' 而非 '\000'）。仅当产出含 id=/^name=/^version= 时才替换，原件留一份 .utf16.bak。
 sd_prop_fix() {
-    local f="${1:-$MODDIR/module.prop}" t enc="" ok=0
+    local f="${1:-$MODDIR/module.prop}" t="" enc="" ok=0 dir=""
     sd_prop_has_nul "$f" || return 0
-    mkdir -p "$SD_DATA" 2>/dev/null
-    t="$SD_DATA/.prop.$$.tmp"
+    dir=${f%/*}
+    if [ -n "$dir" ] && [ -d "$dir" ] && [ -w "$dir" ]; then
+        t="${f}.tmp.$$"
+    else
+        mkdir -p "$SD_DATA" 2>/dev/null
+        t="$SD_DATA/.prop.$$.tmp"
+    fi
     if command -v iconv >/dev/null 2>&1; then
         for enc in UTF-16 UTF-16LE UTF-16BE; do
             iconv -f "$enc" -t UTF-8 "$f" >"$t" 2>/dev/null || continue
@@ -5571,15 +5581,20 @@ sd_prop_fix() {
             sd_prop_has_nul "$t" && continue
             # U+FFFD 说明编码猜错了，中文会变问号，宁可换下一种
             grep -q "$(printf '\357\277\275')" "$t" 2>/dev/null && continue
+            grep -q 'id=' "$t" 2>/dev/null && grep -q '^name=' "$t" 2>/dev/null && grep -q '^version=' "$t" 2>/dev/null || continue
             ok=1; break
         done
     fi
     if [ "$ok" != 1 ]; then
         enc=""
-        tr -d '\000' <"$f" >"$t" 2>/dev/null
-        if [ -s "$t" ] && ! sd_prop_has_nul "$t"; then ok=1; fi
+        tr -d '\0' <"$f" >"$t" 2>/dev/null
+        if [ -s "$t" ] && ! sd_prop_has_nul "$t" \
+            && grep -q 'id=' "$t" 2>/dev/null && grep -q '^name=' "$t" 2>/dev/null && grep -q '^version=' "$t" 2>/dev/null; then
+            ok=1
+        fi
     fi
     if [ "$ok" = 1 ]; then
+        chmod 644 "$t" 2>/dev/null
         cp -f "$f" "$f.utf16.bak" 2>/dev/null
         mv -f "$t" "$f" 2>/dev/null
         _sd_emit W prop "module.prop 不是 UTF-8（${enc:-删 NUL}），已转回，原件存为 module.prop.utf16.bak"
@@ -5631,13 +5646,16 @@ sd_sync_desc() {
         return 0
     fi
 
-    tmp="$SD_DATA/.module.prop.tmp.$$"
+    tmp="$MODDIR/.module.prop.tmp.$$"
+    [ -w "$MODDIR" ] || { mkdir -p "$SD_DATA" 2>/dev/null; tmp="$SD_DATA/.module.prop.tmp.$$"; }
     awk -v d="$d" '
         /^description=/ { print "description=" d; seen = 1; next }
         { print }
         END { if (!seen) print "description=" d }
     ' "$MODDIR/module.prop" >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
-    [ -s "$tmp" ] || { rm -f "$tmp"; return 0; }
+    [ -s "$tmp" ] && grep -q '^id=' "$tmp" 2>/dev/null && grep -q '^name=' "$tmp" 2>/dev/null \
+        || { rm -f "$tmp"; return 0; }
+    chmod 644 "$tmp" 2>/dev/null
     mv -f "$tmp" "$MODDIR/module.prop" 2>/dev/null || { rm -f "$tmp"; return 0; }
 
     printf '%s' "$d" >"$SD_DESC_LAST" 2>/dev/null
