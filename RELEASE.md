@@ -1,20 +1,21 @@
-# Quick Charge v3.1.23-c (Native C)
+# Quick Charge v3.1.24-c (Native C)
 
-完整同步上游 `XiaohaoQvQ/QuickCharge` `v3.2.8` / `v3.2.9` 关键改进及 `v3.1.23` UFCS/PPS 自动提流稳定性加固，原生 C 守护进程 `qcmon` 与 Shell 版保持 1:1 语义对齐，保留方案 A（默认开启 `ufcs_auto=1` + WebUI 一键开关）与全套 Fork 特性（`versionCode: 3012300`）。
+完整同步上游 `XiaohaoQvQ/QuickCharge` `v3.2.10` (`e9f2dd28`)、`v3.2.11` (`e3c045e0`) 与 `141b0336` 全部改进，并修复原生 `qcmon` 缺失 `state.conf` 空转缺陷与多项日志、`tiers` 诊断隐藏问题，保持原生 C 守护进程与 Shell 版语义 1:1 对齐（`versionCode: 3012400`）。
 
 ## 主要变更
 
-- **原生 `qcmon` UFCS / PPS 稳定性与安全加固**：
-  - **安全节点定位与缓冲区对齐**：`uf_locate()` 模糊扫描仅匹配含协议名及电流关键字（`curr`/`ibat`/`icl`/`fcc`）的节点，显式排除 `disable`/`vol`/`vbus`/`exit`/`temp`；统一 `uf_read` / `uf_put` / `uf_active_bit` 路径缓冲至 `MAXPATH + 320`，消除 `-Wformat-truncation` 风险。
-  - **单位锁定与三段式租约**：新增 `uf_read_pinned()`、`uf_lease_write()` 与 `uf_lease_read()`，以 `<proto> <orig> <unit>` 格式持久化租约；读到 `0` 时不降级已锁定的 `µA` 单位，释放与回滚严格按原单位恢复，并在写 `force_active=0` 前校验文件存在性。
-  - **安全接管与 120s 软退避（`run/ufcs.soft`）**：移除 `1200mA` 猜测初值；接管前强制电池电压与温度可读（fail-closed）；`force_val` 不可读或超出 `[800, 12000]mA` 时进入 120s `ufcs.soft` 退避（拔线立即清除）而不置位永久 `ufcs.hold`；写入后校验 `[90%, 110%]` 回读并支持失败自动回滚；`uf_cool_ok()` / `uf_soft_ok()` 统一处理 `now < t` 时钟回绕，`uf_recover()` 启动一并清理 `hold`/`soft`/`cool`。
-  - **2S 折半、3 拍防抖、恒流护航与安全 votable 识别**：2S 电压折半扩展至 `5200–10000mV`；持租期间读不到电池温度立即 fail-closed 交还；`force_active` 掉线执行 3 拍防抖；恒流区（`mv < target - 80`）在步长不变且电流被压低时执行限次（最多 3 次）护航补写；`uf_proto()` 新增安全 votable 兜底（仅采信 `val > 0` 或非自持租约下的 `force_active=1 && force_val > 0`）；`next_tick()` 持租期间收敛休眠上限至 `10s`。
-- **CLI / WebUI 同步**：
-  - `action.sh ufcs on` 同步清除 `ufcs.soft`，`action.sh json` 新增 `uf_hold` / `uf_soft` / `uf_cool` 字段，WebUI 精细展示节点不可写 / 冷却中 / 退避重试状态。
-- **测试覆盖**：扩展 `tests/ufcs-unit.sh` 与 `tests/c-test.sh` 第 `[28]` 组原生测试（覆盖 `force_val=0` 软退避、`UFCS_DISABLE` 排除、3 拍 `force_active` 防抖、恒流护航补写、µA/2S/MMS 及 `Full` 交还），经 `aarch64-linux-gnu-gcc` + QEMU ARM64 验证。
+- **原生 `qcmon` 关键修复与日志两态对齐（修复 C1 + L2）**：
+  - **修复缺失 `state.conf` 导致全零空转（C1）**：`conf_load()` 在 `fopen` 失败（`ENOENT` 或 `g_c.tick == 0`）时先调用 `conf_defaults()` 再返回，彻底消除重置配置或首次运行缺少 `state.conf` 时 `tick=0` 引发 100% CPU 忙等以及 `log_level=0` / `ufcs_auto=0` 失效的严重隐患。
+  - **默认 `log_level=2` 与两态归一化（L2）**：`conf_defaults()` 默认启用 `log_level=2`；`conf_load()` 解析缺省值改为 `2` 并执行 `(g_c.log_level == 0) ? 0 : 2` 归一化，防止旧配置 `log_level=3/4` 持续刷调试日志且在 WebUI/状态输出中被隐藏。
+- **诊断日志两态化与升级迁移（合入 `e9f2dd28` + 修复 L1/L2/L4）**：
+  - 同步更新 `customize.sh` 新装默认 `log_level=2` 及 `defrev < 7` 升级迁移（`1/3/4 -> 2`，保留 `0`）；CLI（`action.sh level on|off`）、菜单与 WebUI 统一为两态开关（`开启` / `关闭`），修正 `off` 仅留错误的帮助文案并移除失效分支。
+- **`tiers` 温控档位与限流点诊断重构（合入 `e3c045e0` + `141b0336` + 修复 T1–T7）**：
+  - 采用紧凑双行布局并同时探测 `$SD_PS/battery` 与 `$SD_OPLUS_CHG`（标注 `[oplus]`，无桩节点遮蔽）；补充 `chg_current_max`、`$SD_OPLUS_USB/current_max` 与 `oplus_cool_down` / `charger/cool_down` 探测，并更新 `sd_probe` votable 文案。
+  - 精确区分 mA / µA 单位及 `charge_control_limit` 档位索引（不再误报 `4mA`/`0mA`）；独立校验归一化 mA 的 `fcc` / `cmax`（修复单侧空值报错、混单位误判与 32 位溢出）；区分 `cool_down=1`（10W 限流）与 `>=2`（温控降档）；离线状态跳过无效判定并在查询前刷新协议缓存；加固 `dash`/`mksh`/BusyBox 引号与前导零八进制安全。
+- **测试覆盖**：扩展 `tests/c-test.sh` 第 `[29]` 组原生测试（验证缺失 `state.conf` 默认参数与无空转、`log_level=4 -> 2` 屏蔽 `D` 级日志同时保留 `I` 级日志、`log_level=0` 静默），并新增 `tests/tiers-log-unit.sh` 接入 CI 全量验证。
 
 ## 发布产物
 
-- `QuickCharge-v3.1.23-c.zip`：内置 ARM64 `bin/qcmon` 的完整可刷入模块包
+- `QuickCharge-v3.1.24-c.zip`：内置 ARM64 `bin/qcmon` 的完整可刷入模块包
 - `update.json`：模块在线更新元数据
 - `RELEASE.md`：本版本更新说明

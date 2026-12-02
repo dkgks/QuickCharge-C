@@ -1,9 +1,5 @@
 #!/system/bin/sh
-# ---------------------------------------------------------------
-# Quick Charge (QC) — 源码完全公开，可自由查看、修改、分发。
-# 禁止商业用途，禁止用于任何违反法律法规的场景。
-# Fully open source. Commercial use and any unlawful use prohibited.
-# ---------------------------------------------------------------
+# Quick Charge (QC) — GPLv3 开源免费
 
 SKIPMOUNT=true
 PROPFILE=false
@@ -101,7 +97,7 @@ cells_mode=auto
 off_manual=0
 overrides_off=0
 overrides_manual=0
-log_level=1
+log_level=2
 tick=15
 hot_cutoff=off"
 
@@ -188,6 +184,21 @@ if [ "$defrev" -lt 6 ]; then
         ui_print "  确实要关闭: su 0 sh $MODPATH/action.sh overrides off"
     fi
     sd_state_set defrev 6
+fi
+if [ "$defrev" -lt 7 ]; then
+    # 3.1.24 起诊断日志仅保留「开启(2) / 关闭(0)」两档，默认 2：
+    # 保留用户明确设过的 0，将历史 1/3/4 落盘为 2，避免旧 3/4 继续刷调试日志。
+    if grep -q '^log_level=' "$SD_STATE" 2>/dev/null; then
+        _lv_raw=$(sed -n 's/^log_level=//p' "$SD_STATE" 2>/dev/null | head -1)
+        case "$_lv_raw" in
+            0|2) ;;
+            off) sd_state_set log_level 0 ;;
+            *)   sd_state_set log_level 2 ;;
+        esac
+    else
+        sd_state_set log_level 2
+    fi
+    sd_state_set defrev 7
 fi
 
 [ "$(sd_state_get temp_mode off)" = "dyn" ] && {

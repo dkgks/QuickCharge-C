@@ -332,8 +332,8 @@ static void conf_defaults(void)
     g_c.shell_temp = 30;   /* 与 shell 侧 sd_shell_target 的缺省一致 */
     g_c.tick = 15;
     g_c.chg_unlock = 0;
-    /* 默认事件级：0 只留 E，日志面板会空得没法排查 */
-    g_c.log_level = 1;
+    /* 默认详细级（与两态开关对齐）：0 仅留 E，2 开启详细日志 */
+    g_c.log_level = 2;
     g_c.ufcs_auto = 1;
     g_c.ufcs_mv = 4400;
     g_c.ufcs_t = 42;
@@ -353,7 +353,10 @@ static int parse_i(const char *v, int def)
 static void conf_load(void)
 {
     FILE *f = fopen(g_state, "r");
-    if (!f) return;
+    if (!f) {
+        if (errno == ENOENT || g_c.tick == 0) conf_defaults();
+        return;
+    }
     char line[MAXLINE];
     conf_defaults();
     while (fgets(line, sizeof line, f)) {
@@ -374,7 +377,7 @@ static void conf_load(void)
         else if (!strcmp(k, "batt_spoof")) g_c.batt_spoof = parse_i(v, 0);
         else if (!strcmp(k, "tick")) g_c.tick = parse_i(v, 15);
         else if (!strcmp(k, "chg_unlock")) g_c.chg_unlock = parse_i(v, 0);
-        else if (!strcmp(k, "log_level")) g_c.log_level = parse_i(v, 1);
+        else if (!strcmp(k, "log_level")) g_c.log_level = parse_i(v, 2);
         else if (!strcmp(k, "hz")) snprintf(g_c.hz, sizeof g_c.hz, "%s", v);
         else if (!strcmp(k, "hz_hard")) g_c.hz_hard = parse_i(v, 0);
         else if (!strcmp(k, "hz_prev_mcfr")) snprintf(g_c.hz_prev_mcfr, sizeof g_c.hz_prev_mcfr, "%s", v);
@@ -389,7 +392,7 @@ static void conf_load(void)
     /* 与 shell 版 _sd_clamp 的兜底值保持一致 */
     if (g_c.tick < 5 || g_c.tick > 300) g_c.tick = 15;
     if (g_c.shell_temp < 20 || g_c.shell_temp > 33) g_c.shell_temp = 30;
-    if (g_c.log_level < 0 || g_c.log_level > 4) g_c.log_level = 1;
+    g_c.log_level = (g_c.log_level == 0) ? 0 : 2;
     if (g_c.hot_cutoff && (g_c.hot_cutoff < 42 || g_c.hot_cutoff > 55)) g_c.hot_cutoff = 0;
     g_c.ufcs_auto = (g_c.ufcs_auto == 0) ? 0 : 1;
     if (g_c.ufcs_mv < 4000 || g_c.ufcs_mv > 4600) g_c.ufcs_mv = 4400;

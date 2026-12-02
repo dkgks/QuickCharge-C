@@ -950,6 +950,51 @@ done
 has "连丢 3 拍记系统收回日志" "系统收回 force_active" "$BASE/data/log.txt"
 daemon_stop
 
+echo "[29] 缺失 state.conf 安全默认与 log_level 两态归一（0/2）"
+# 29a. state.conf 缺失时必须落回 conf_defaults（log_level=2, tick=15, shell_temp=30, mode=off），不能全零空转
+setup
+rm -f "$BASE/data/state.conf"
+out=$(run once)
+echo "$out" | grep -q 'mode=off' && ok "缺省 state.conf：mode=off" || bad "缺省 mode 错：$out"
+echo "$out" | grep -q 'out=30'   && ok "缺省 state.conf：shell_temp=30" || bad "缺省 shell_temp 错：$out"
+bout=$(run bench 1)
+echo "$bout" | grep -q 'tick=15s' && ok "缺省 state.conf：tick=15s（不空转）" || bad "缺省 tick 错：$bout"
+rm -f "$BASE/data/log.txt"
+screen_on
+daemon_start
+sleep 4
+daemon_stop
+L="$BASE/data/log.txt"
+has "缺省 state.conf：守护输出启动日志（log_level!=0 且 tick=15s mode=off）" \
+    "I \[daemon\] qcmon .* 启动：tick=15s mode=off" "$L"
+nhas "缺省 state.conf：默认 log_level=2 不输出 D 日志" "D \[" "$L"
+
+# 29b. log_level=4 归一为 2：写 I 日志，不输出 D [scan] / D [thermal]
+setup
+state static 30
+printf '30000\n' >"$(z thermal_zone1)/temp"
+screen_on
+daemon_start
+sleep 4
+daemon_stop
+L="$BASE/data/log.txt"
+has  "log_level=4 归一为 2：正常输出 I 日志" "I \[daemon\]" "$L"
+nhas "log_level=4 归一为 2：不输出 D [ 调试日志" "D \[" "$L"
+
+# 29c. log_level=0 仍抑制 I/W/D 日志（配合 [18] 一起校验）
+setup
+state static 30
+sed -i 's/^log_level=.*/log_level=0/' "$BASE/data/state.conf"
+printf '38000\n' >"$(z thermal_zone1)/temp"
+screen_on
+daemon_start
+sleep 4
+daemon_stop
+L="$BASE/data/log.txt"
+nhas "log_level=0：抑制 I 日志" "I \[" "$L"
+nhas "log_level=0：抑制 W 日志" "W \[" "$L"
+nhas "log_level=0：抑制 D 日志" "D \[" "$L"
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

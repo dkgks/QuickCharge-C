@@ -51,11 +51,8 @@ _sd_lv=0
 _sd_rot=0
 
 # 日志分级（log_level）：
-#   0 关闭（默认）：只有 E 落盘，其余一律不写
-#   1 事件：启停、插拔、协议/屏幕切换、降流与回写，量小，适合长期开
-#   2 详细：在事件基础上，每个状态变化记一条完整现场（一次定位用的就是这级）
-#   3 逐轮：每轮 tick 的判定细节
-#   4 调试：节点级 trace
+#   0 关闭：只有 E 落盘，其余一律不写
+#   2 开启（详细，默认）：记录事件、充电快照与现场（历史 1/3/4 加载时归一为 2）
 _sd_emit() {
     local lv="$1" tag="$2" need plv
     shift 2
@@ -213,11 +210,14 @@ sd_log_is_current() {
     [ "$(sd_file_mtime "$SD_LOG")" -ge "$b" ]
 }
 
-# 切换日志级别。开启时先写会话头 + 环境 + 当前现场，
-# 复现完直接导出就是一份能定位的日志，不用再等下一次变化。
+# 切换诊断日志开关：只有「开启（详细=2）」和「关闭（0）」两档，其余数字兼容落到 2。
 sd_set_log() {
     local v="$1"
-    case "$v" in 0|1|2|3|4) ;; *) printf '级别需为 0~4\n'; return 1 ;; esac
+    case "$v" in
+        0|off|close|关闭) v=0 ;;
+        on|1|2|3|4|开|开启|详细) v=2 ;;
+        *) printf '用法: level on|off\n'; return 1 ;;
+    esac
     if [ "$v" = 0 ]; then
         sd_info log "日志关闭（级别 0）"
         sd_state_set log_level 0
@@ -569,7 +569,7 @@ sd_probe() {
         printf '  mtk_battery_cmd: 无\n'
     fi
     if [ -d "$SD_VOTABLE" ]; then
-        printf '  oplus-votable: 存在 · 仅 UFCS/PPS 有效，本模块只探测不写\n'
+        printf '  oplus-votable: 存在 · 仅 UFCS/PPS 有效，模块会写 force_val 提流\n'
     else
         printf '  oplus-votable: 无\n'
     fi
@@ -661,7 +661,7 @@ sd_state_load() {
     _st_hz=""; _st_hz_prev_peak=""; _st_hz_prev_min=""; _st_hz_hard=""; _st_hz_prev_mcfr=""; _st_power_scale=""
     _st_cells_mode=""; _st_batt_spoof=""; _st_hot_cutoff=""
     _st_ufcs_auto=""; _st_ufcs_mv=""; _st_ufcs_t=""
-    [ -f "$SD_STATE" ] || { _st_log_level=1; _sd_lv=1; return 0; }
+    [ -f "$SD_STATE" ] || { _st_log_level=2; _sd_lv=2; return 0; }
     local k v
     while IFS='=' read -r k v; do
         case "$k" in
@@ -670,7 +670,7 @@ sd_state_load() {
             *) eval "_st_$k=\$v" ;;
         esac
     done 2>/dev/null <"$SD_STATE"
-    case "$_st_log_level" in 0|1|2|3|4) _sd_lv=$_st_log_level ;; *) _st_log_level=1; _sd_lv=1 ;; esac
+    case "$_st_log_level" in 0|off) _st_log_level=0; _sd_lv=0 ;; *) _st_log_level=2; _sd_lv=2 ;; esac
     return 0
 }
 
@@ -685,7 +685,7 @@ sd_state_get() {
         noncore_temp)   printf '%s' "${_st_noncore_temp:-${2:-off}}" ;;
         curve_offset)   printf '%s' "${_st_curve_offset:-${2:-120}}" ;;
         defrev)         printf '%s' "${_st_defrev:-${2:-2}}" ;;
-        log_level)      printf '%s' "${_st_log_level:-${2:-1}}" ;;
+        log_level)      printf '%s' "${_st_log_level:-${2:-2}}" ;;
         tick)           printf '%s' "${_st_tick:-${2:-15}}" ;;
         hz)             printf '%s' "${_st_hz:-${2:-off}}" ;;
         hz_prev_peak)   printf '%s' "${_st_hz_prev_peak:-${2:-}}" ;;
@@ -712,8 +712,8 @@ sd_state_set() {
     [ "$_sd_st_loaded" = 1 ] || sd_state_load
     case "$k" in
         ''|*[!a-z_]*) return 1 ;;
-        log_level) _st_log_level=$v
-                   case "$v" in 0|1|2|3|4) _sd_lv=$v ;; esac ;;
+        log_level) case "$v" in 0|off) v=0 ;; *) v=2 ;; esac
+                   _st_log_level=$v; _sd_lv=$v ;;
         *) eval "_st_$k=\$v" ;;
     esac
     [ -f "$SD_STATE" ] || : >"$SD_STATE"
@@ -4635,61 +4635,213 @@ sd_chg_line() {
     printf '%s' "$_sd_chg_line_v"
 }
 
-# 电流节点统一显示成 mA：7 位以上按 µA 换算，cool_down 这类小整数原样输出。
-_sd_tier_val() {
-    local v=$1
-    case "$v" in
-        ''|*[!0-9-]*) printf '%s' "$v"; return 0 ;;
-    esac
-    if [ "${#v}" -ge 7 ]; then
-        printf '%smA' "$((v / 1000))"
+# 校验非负整数并剥离前导 0，避免 dash/mksh 的 $((...)) 把 0800 当八进制报错。
+_sd_tier_uint() {
+    local v="$1"
+    case "$v" in ''|*[!0-9]*) return 1 ;; esac
+    while :; do
+        case "$v" in
+            0[0-9]*) v=${v#0} ;;
+            *) break ;;
+        esac
+    done
+    _sd_rv="$v"
+    return 0
+}
+
+# 把电流节点原值归一成 mA 整数写入 _sd_rv：>=50000 按 µA 除以 1000（覆盖 100mA USB 挂起
+# 档 100000µA），<50000 按 mA 原样输出（避免把 oplus_chg/bcc_current/input_current_limit 的
+# 4400mA 误除以 1000 变成 4mA）。
+_sd_tier_to_ma() {
+    local v=""
+    _sd_tier_uint "$2" || return 1
+    v=$_sd_rv
+    if [ "$v" -ge 50000 ]; then
+        _sd_rv=$((v / 1000))
     else
-        printf '%s' "$v"
+        _sd_rv=$v
     fi
+    return 0
+}
+
+# 节点展示格式化：区分电流节点（mA/µA 归一）与 charge_control_limit（<=100 为温控档位，不是 µA）。
+_sd_tier_fmt() {
+    local p="$1" raw="$2" v=""
+    case "$p" in
+        */charge_control_limit|*/charge_control_limit_max)
+            _sd_tier_uint "$raw" || { printf '%s' "$raw"; return 0; }
+            v=$_sd_rv
+            if [ "$v" -ge 50000 ]; then
+                printf '%smA' "$((v / 1000))"
+            elif [ "$v" -gt 100 ]; then
+                printf '%smA' "$v"
+            else
+                printf '%s' "$v"
+            fi
+            return 0 ;;
+        */constant_charge_current|*/constant_charge_current_max|*/current_max|\
+        */input_current_limit|*/bcc_current|*/chg_current_max)
+            _sd_tier_to_ma "$p" "$raw" || { printf '%s' "$raw"; return 0; }
+            printf '%smA' "$_sd_rv"
+            return 0 ;;
+    esac
+    printf '%s' "$raw"
+}
+
+_sd_tier_name() {
+    local p="$1"
+    case "$p" in
+        "$SD_PS/battery/"*) printf '%s' "${p##*/}" ;;
+        "$SD_PS/"*)         printf '%s' "${p#$SD_PS/}" ;;
+        "$SD_OPLUS_USB/"*)  printf 'usb/%s' "${p##*/}" ;;
+        *)                  printf '%s' "${p##*/}" ;;
+    esac
 }
 
 _sd_tier_row() {
-    local p=$1 hint=$2 v w
+    local p="$1" hint="$2" v="" w="" tag=""
     [ -e "$p" ] || return 1
     sd_read1 "$p" || return 1
-    v=$(_sd_tier_val "$_sd_rv")
+    v=$(_sd_tier_fmt "$p" "$_sd_rv")
     [ -w "$p" ] && w=yes || w=no
-    printf '  %-38s %-11s %-4s %s\n' "${p#$SD_PS/}" "$v" "$w" "$hint"
+    case "$p" in
+        "$SD_OPLUS_CHG/"*|"$SD_OPLUS_USB/"*|"${SD_OPLUS_CHG%/*}/charger/"*|*/oplus_chg/*) tag="[oplus] " ;;
+    esac
+    printf '  %-28s %-9s %s\n' "$(_sd_tier_name "$p")" "$v" "$w"
+    printf '      %s%s\n' "$tag" "$hint"
     _sd_tier_hit=$((_sd_tier_hit + 1))
     return 0
 }
 
+# 同名节点两处都查且不互相遮蔽：ColorOS 上 power_supply 常有占位 0，真实限流在 oplus_chg。
+_sd_tier_pair() {
+    local n="$1" hint="$2" hit=0
+    _sd_tier_row "$SD_PS/battery/$n" "$hint" && hit=1
+    [ "$SD_OPLUS_CHG/$n" != "$SD_PS/battery/$n" ] && \
+        _sd_tier_row "$SD_OPLUS_CHG/$n" "$hint" && hit=1
+    [ "$hit" = 1 ]
+}
+
+# 从候选路径挑出最有效电流（mA，上限 50000mA 防 INT_MAX 哨兵），优先非零值避免被占位 0 遮蔽。
+_sd_tier_pick_ma() {
+    local p="" best="" v=""
+    _sd_rv=""
+    for p in "$@"; do
+        [ -e "$p" ] && sd_read1 "$p" || continue
+        _sd_tier_to_ma "$p" "$_sd_rv" || continue
+        v=$_sd_rv
+        if [ "$v" -gt 0 ] && [ "$v" -le 50000 ]; then
+            _sd_rv=$v
+            return 0
+        fi
+        [ -z "$best" ] && [ "$v" -le 50000 ] && best=$v
+    done
+    [ -n "$best" ] && { _sd_rv=$best; return 0; }
+    return 1
+}
+
+# 用节点值直接指出限流点，不用人再算。
+_sd_tier_verdict() {
+    local p="" v="" th="" lim="" cool="" fcc_ma="" cmax_ma="" hit=""
+
+    for p in "$SD_PS/battery/thermal_charging" "$SD_OPLUS_CHG/thermal_charging"; do
+        [ -e "$p" ] && sd_read1 "$p" && _sd_tier_uint "$_sd_rv" || continue
+        v=$_sd_rv
+        if [ "$v" -gt 0 ]; then th=$v; break; fi
+    done
+    [ -n "$th" ] && { printf '限流点：系统温控正在限充（thermal_charging=%s）\n' "$th"; hit=1; }
+
+    for p in "$SD_PS/battery/charge_control_limit" "$SD_OPLUS_CHG/charge_control_limit"; do
+        [ -e "$p" ] && sd_read1 "$p" && _sd_tier_uint "$_sd_rv" || continue
+        v=$_sd_rv
+        if [ "$v" -gt 0 ]; then lim=$v; break; fi
+    done
+    if [ -n "$lim" ]; then
+        if [ "$lim" -ge 50000 ]; then
+            printf '限流点：thermal HAL 写入了 %smA\n' "$((lim / 1000))"
+        elif [ "$lim" -gt 100 ]; then
+            printf '限流点：thermal HAL 写入了 %smA\n' "$lim"
+        else
+            printf '限流点：thermal HAL 限流档位 %s（charge_control_limit=%s）\n' "$lim" "$lim"
+        fi
+        hit=1
+    fi
+
+    for p in "$SD_PS/battery/cool_down" "$SD_OPLUS_CHG/cool_down" \
+             "$SD_OPLUS_CHG/oplus_cool_down" "${SD_OPLUS_CHG%/*}/charger/cool_down"; do
+        [ -e "$p" ] && sd_read1 "$p" && _sd_tier_uint "$_sd_rv" || continue
+        v=$_sd_rv
+        if [ "$v" -gt 0 ]; then cool=$v; break; fi
+    done
+    if [ -n "$cool" ]; then
+        if [ "$cool" = 1 ]; then
+            printf '限流点：系统仅 10W 限制（cool_down=1，请检查电池设置/温控开关）\n'
+        else
+            printf '限流点：驱动降流档 cool_down=%s\n' "$cool"
+        fi
+        hit=1
+    fi
+
+    _sd_tier_pick_ma "$SD_PS/battery/constant_charge_current_max" \
+                     "$SD_OPLUS_CHG/constant_charge_current_max" && fcc_ma=$_sd_rv
+    _sd_tier_pick_ma "$SD_PS/battery/current_max" \
+                     "$SD_OPLUS_CHG/current_max" \
+                     "$SD_PS/battery/chg_current_max" \
+                     "$SD_OPLUS_CHG/chg_current_max" && cmax_ma=$_sd_rv
+    if [ -n "$fcc_ma" ] && [ -n "$cmax_ma" ] && [ "$fcc_ma" -gt 0 ] && [ "$cmax_ma" -gt 0 ]; then
+        if [ $((fcc_ma * 10)) -lt $((cmax_ma * 9)) ]; then
+            printf '限流点：FCC %smA，低于上限 %smA\n' "$fcc_ma" "$cmax_ma"
+            hit=1
+        fi
+    fi
+
+    [ -n "$hit" ] || printf '限流点：没有节点在压，功率由充电器档位与电池电压决定\n'
+}
 
 # 把真正能改充电电流的节点全列出来，谁在限一眼可见。
 # 3.0.8 删掉了 horae 开关：它只管 CPU/GPU 降频与亮度，跟充电无关。
 sd_tier_report() {
-    local bt="" tech="" st="" cool=""
+    local bt="" proto="" st="" offline=""
     _sd_tier_hit=0
 
     sd_batt_temp_v && bt=$_sd_rv
-    sd_read1 "$SD_PS/battery/charge_technology" 2>/dev/null && tech=$_sd_rv
+    sd_proto_forget
+    sd_proto_resolve && proto=$_sd_proto
     sd_batt_status_v && st=$_sd_rv
+    case "$st" in Charging|Full) ;; *) offline=1 ;; esac
+    case "$proto" in ''|unknown|none) proto="?" ;; esac
 
     printf '充电阶梯诊断（能左右充电电流的节点）\n\n'
-    printf '  %-38s %-11s %-4s %s\n' "node" "value" "wr" "note"
+    printf '  %-28s %-9s %s\n' "node" "value" "wr"
 
-    _sd_tier_row "$SD_PS/battery/charge_control_limit"    "thermal HAL 额外限流，0=未限"
-    _sd_tier_row "$SD_PS/battery/charge_control_limit_max" "thermal HAL 可写到这个上限"
-    _sd_tier_row "$SD_PS/battery/thermal_charging"        "1=系统温控正在限充"
-    _sd_tier_row "$SD_PS/battery/step_charging"           "阶梯充电开关（部分机型有）"
-    _sd_tier_row "$SD_PS/battery/constant_charge_current_max" "电池侧 FCC，驱动当前允许值"
-    _sd_tier_row "$SD_PS/battery/constant_charge_current" "同上（瞬时目标）"
-    _sd_tier_row "$SD_PS/battery/current_max"             "电池侧上限"
-    _sd_tier_row "$SD_PS/battery/input_current_limit"     "MTK 输入限流"
-    _sd_tier_row "$SD_PS/usb/current_max"                 "输入侧上限，写它会打断 PD/VOOC"
-    _sd_tier_row "$SD_PS/battery/bcc_current"             "分电流档（双电芯）"
-    _sd_tier_row "$SD_OPLUS_CHG/cool_down"                "亮屏降流档，0=不降"
+    _sd_tier_pair "charge_control_limit"    "thermal HAL 额外限流，0=未限"
+    _sd_tier_pair "charge_control_limit_max" "thermal HAL 可写到这个上限"
+    _sd_tier_pair "thermal_charging"        "1=系统温控正在限充"
+    _sd_tier_pair "step_charging"           "阶梯充电开关（部分机型有）"
+    _sd_tier_pair "constant_charge_current_max" "电池侧 FCC，驱动当前允许值"
+    _sd_tier_pair "constant_charge_current" "同上（瞬时目标）"
+    _sd_tier_pair "current_max"             "电池侧上限"
+    _sd_tier_row  "$SD_PS/battery/input_current_limit" "MTK 输入限流"
+    _sd_tier_row  "$SD_PS/usb/current_max"  "输入侧上限，写它会打断 PD/VOOC"
+    [ "$SD_OPLUS_USB/current_max" != "$SD_PS/usb/current_max" ] && \
+        _sd_tier_row "$SD_OPLUS_USB/current_max" "输入侧上限，写它会打断 PD/VOOC"
+    _sd_tier_pair "bcc_current"             "分电流档（双电芯）"
+    _sd_tier_pair "chg_current_max"         "驱动侧充电电流上限"
+    _sd_tier_pair "cool_down"               "亮屏降流档，0=不降"
+    _sd_tier_row  "$SD_OPLUS_CHG/oplus_cool_down" "亮屏降流档，0=不降"
+    _sd_tier_row  "${SD_OPLUS_CHG%/*}/charger/cool_down" "亮屏降流档，0=不降"
 
     if [ "$_sd_tier_hit" -eq 0 ]; then
         printf '  （一个都没找到：这台机的限流在驱动内部，没有对外节点）\n'
     fi
 
-    printf '\n电池 %s℃  协议 %s  状态 %s\n' "${bt:-?}" "${tech:-?}" "${st:-?}"
+    printf '\n电池 %s℃  协议 %s  状态 %s\n' "${bt:-?}" "${proto:-?}" "${st:-?}"
+    if [ -n "$offline" ]; then
+        printf '当前没在充电，上面输入侧的数值是待机默认值，不代表协商结果。\n'
+        printf '限流点：当前未充电，插电后再判定\n'
+    else
+        _sd_tier_verdict
+    fi
 
     printf '\n判读：\n'
     printf '  阶梯来自两处：系统 thermal HAL 写 charge_control_limit / thermal_charging，\n'
