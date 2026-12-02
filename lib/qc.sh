@@ -129,11 +129,19 @@ _sd_uptime() {
     _sd_rv=$u
 }
 
+_sd_now() {
+    local t=""
+    t=$(date +%s 2>/dev/null) || t=0
+    case "$t" in ''|*[!0-9]*) t=0 ;; esac
+    _sd_rv=$t
+}
+
 sd_boot_ts() {
     local up now
     _sd_uptime
     up=$_sd_rv
-    now=$(date +%s 2>/dev/null) || now=0
+    _sd_now
+    now=$_sd_rv
     [ "${now:-0}" -gt 0 ] || { printf '0'; return 0; }
     [ "$up" -gt 0 ] || { printf '0'; return 0; }
     printf '%s' $((now - up))
@@ -143,7 +151,7 @@ sd_file_mtime() {
     local t
     t=$(stat -c %Y "$1" 2>/dev/null) || t=""
     case "$t" in
-        ''|*[!0-9]*) t=$(date +%s 2>/dev/null || printf '0') ;;
+        ''|*[!0-9]*) _sd_now; t=$_sd_rv ;;
     esac
     printf '%s' "$t"
 }
@@ -220,12 +228,10 @@ sd_set_log() {
     esac
     if [ "$v" = 0 ]; then
         sd_info log "日志关闭（级别 0）"
-        sd_state_set log_level 0
-        _sd_lv=0
+        sd_state_set log_level 0 || return 1
         return 0
     fi
-    sd_state_set log_level "$v"
-    _sd_lv=$v
+    sd_state_set log_level "$v" || return 1
     sd_session log "日志开启 level=$v"
     sd_dump_env
     # C 守护下一拍就会打首帧，shell 再打一条只会在同一秒里重复一遍
@@ -473,6 +479,43 @@ sd_check() {
         *)        printf '[--] 提流     %s（仅 UFCS / PPS 生效）\n' "$(sd_uf_line)" ;;
     esac
 
+    local iv="" ii="" im="" ib=""
+    for e in "$SD_OPLUS_USB/voltage_now" "$SD_PS/usb/voltage_now"; do
+        [ -e "$e" ] || continue
+        sd_read1 "$e" || continue
+        sd_uv_norm "$_sd_rv" || continue
+        case "$_sd_rv" in ''|*[!0-9]*) continue ;; esac
+        [ "$_sd_rv" -ge 1000000 ] && { iv=$_sd_rv; break; }
+    done
+    for e in "$SD_OPLUS_USB/current_now" "$SD_PS/usb/current_now"; do
+        [ -e "$e" ] || continue
+        sd_read1 "$e" || continue
+        sd_uv_norm "$_sd_rv" || continue
+        case "${_sd_rv#-}" in ''|*[!0-9]*) continue ;; esac
+        ii=$_sd_rv
+        break
+    done
+    for e in "$SD_OPLUS_USB/current_max" "$SD_PS/usb/current_max"; do
+        [ -e "$e" ] || continue
+        sd_read1 "$e" || continue
+        sd_uv_norm "$_sd_rv" || continue
+        case "$_sd_rv" in ''|*[!0-9]*) continue ;; esac
+        [ "$_sd_rv" -gt 0 ] && { im=$_sd_rv; break; }
+    done
+    if [ -n "$iv" ] && [ "$iv" -ge 1000000 ]; then
+        if [ "$iv" -ge 10000000 ]; then ib="高压档"
+        elif [ "$iv" -ge 7000000 ]; then ib="9V 档"
+        elif [ "$iv" -ge 4000000 ]; then ib="5V 档"
+        fi
+        printf '[ok] 输入     %sV' "$(awk -v v="$iv" 'BEGIN{printf "%.2f", v/1e6}' 2>/dev/null)"
+        [ -n "$ii" ] && printf ' · %sA' "$(awk -v i="$ii" 'BEGIN{printf "%.2f", (i<0?-i:i)/1e6}' 2>/dev/null)"
+        [ -n "$im" ] && printf ' · 上限 %sA' "$(awk -v i="$im" 'BEGIN{printf "%.2f", i/1e6}' 2>/dev/null)"
+        [ -n "$ib" ] && printf '（%s）' "$ib"
+        printf '\n'
+    else
+        printf '[--] 输入     未接充电器或读不到\n'
+    fi
+
     if [ "$ok" -eq 0 ]; then
         grade=D; note="温区读不到，伪装没有依据"
     elif [ "$temp_ok" = 1 ] && [ "$cfg" -gt 0 ]; then
@@ -649,6 +692,10 @@ _st_hz_hard=""
 _st_hz_prev_mcfr=""
 _st_power_scale=""
 _st_batt_spoof=""
+_st_shell_temp_manual=""
+_st_chg_unlock=""
+_st_overrides_off=""
+_st_overrides_manual=""
 _st_ufcs_auto=""
 _st_ufcs_mv=""
 _st_ufcs_t=""
@@ -660,6 +707,7 @@ sd_state_load() {
     _st_log_level=""; _st_tick=""; _st_defrev=""
     _st_hz=""; _st_hz_prev_peak=""; _st_hz_prev_min=""; _st_hz_hard=""; _st_hz_prev_mcfr=""; _st_power_scale=""
     _st_cells_mode=""; _st_batt_spoof=""; _st_hot_cutoff=""
+    _st_shell_temp_manual=""; _st_chg_unlock=""; _st_overrides_off=""; _st_overrides_manual=""
     _st_ufcs_auto=""; _st_ufcs_mv=""; _st_ufcs_t=""
     [ -f "$SD_STATE" ] || { _st_log_level=2; _sd_lv=2; return 0; }
     local k v
@@ -708,37 +756,72 @@ sd_state_get() {
 }
 
 sd_state_set() {
-    local k="$1" v="$2"
+    local k="$1" v="$2" _wrote=0
     [ "$_sd_st_loaded" = 1 ] || sd_state_load
     case "$k" in
         ''|*[!a-z_]*) return 1 ;;
-        log_level) case "$v" in 0|off) v=0 ;; *) v=2 ;; esac
-                   _st_log_level=$v; _sd_lv=$v ;;
-        *) eval "_st_$k=\$v" ;;
+        log_level) case "$v" in 0|off) v=0 ;; *) v=2 ;; esac ;;
     esac
     [ -f "$SD_STATE" ] || : >"$SD_STATE"
 
-    local _lk="$SD_DATA/.state.lock" _i=0 _tmp
-    while ! mkdir "$_lk" 2>/dev/null; do
-        _i=$((_i + 1))
-        if [ "$_i" -gt 100 ]; then
-            rmdir "$_lk" 2>/dev/null
+    local _lk="$SD_DATA/.state.lock" _i=0 _tmp _locked=0 _lp="" _op=""
+    while [ "$_i" -lt 40 ]; do
+        if mkdir "$_lk" 2>/dev/null; then
+            printf '%s\n' "$$" >"$_lk/pid" 2>/dev/null
+            _locked=1
             break
         fi
-        [ $((_i % 10)) -eq 0 ] && sleep 0.01 2>/dev/null
+        _lp=""
+        read -r _lp 2>/dev/null <"$_lk/pid"
+        _lp=${_lp%"$SD_CR"}
+        case "$_lp" in
+            ''|*[!0-9]*)
+                if [ "$_i" -ge 30 ]; then
+                    rm -f "$_lk/pid" 2>/dev/null
+                    rmdir "$_lk" 2>/dev/null
+                fi
+                ;;
+            *)
+                if [ "$_lp" -gt 1 ] && ! kill -0 "$_lp" 2>/dev/null; then
+                    rm -f "$_lk/pid" 2>/dev/null
+                    rmdir "$_lk" 2>/dev/null
+                    _i=$((_i + 1))
+                    continue
+                fi
+                ;;
+        esac
+        _i=$((_i + 1))
+        sleep 0.05 2>/dev/null || sleep 1
     done
+    if [ "$_locked" != 1 ]; then
+        sd_warn state "等待 state.conf 锁超时，跳过写入 $k"
+        return 1
+    fi
 
     if grep -q "^$k=" "$SD_STATE" 2>/dev/null; then
         _tmp="$SD_STATE.t.$$"
         if awk -v k="$k" -v v="$v" 'BEGIN{FS="="} $1==k{print k"="v;next}{print}' \
                 "$SD_STATE" >"$_tmp" 2>/dev/null && [ -s "$_tmp" ]; then
-            mv -f "$_tmp" "$SD_STATE"
+            mv -f "$_tmp" "$SD_STATE" 2>/dev/null && _wrote=1
         fi
         rm -f "$_tmp" 2>/dev/null
     else
-        printf '%s=%s\n' "$k" "$v" >>"$SD_STATE"
+        printf '%s=%s\n' "$k" "$v" >>"$SD_STATE" 2>/dev/null && _wrote=1
     fi
-    rmdir "$_lk" 2>/dev/null
+    if [ "$_locked" = 1 ]; then
+        _op=""
+        read -r _op 2>/dev/null <"$_lk/pid"
+        _op=${_op%"$SD_CR"}
+        if [ "$_op" = "$$" ] || [ -z "$_op" ]; then
+            rm -f "$_lk/pid" 2>/dev/null
+            rmdir "$_lk" 2>/dev/null
+        fi
+    fi
+    [ "$_wrote" = 1 ] || return 1
+    case "$k" in
+        log_level) _st_log_level=$v; _sd_lv=$v ;;
+        *)         eval "_st_$k=\$v" ;;
+    esac
     return 0
 }
 
@@ -754,7 +837,9 @@ sd_state_int() {
 
 sd_state_dump() {
     [ -f "$SD_STATE" ] || { printf 'empty'; return 0; }
-    awk 'BEGIN{FS="=";s=""} $1!=""&&$1!~/^#/{s=s (s==""?"":" ") $0} END{print (s==""?"empty":s)}' \
+    awk 'BEGIN{FS="=";s=""} $1!=""&&$1!~/^#/{
+            if ($1=="log_level" && $2!="0" && $2!="off") $0="log_level=2"
+            s=s (s==""?"":" ") $0 } END{print (s==""?"empty":s)}' \
         "$SD_STATE" 2>/dev/null
 }
 
@@ -1241,18 +1326,27 @@ _sd_proto_why=""
 # 拔线后仍常驻 5V/500mA（标准 SDP 的值），拿它判协议会把没插电显示成 PD。
 # 有 online/present 就照它；没有就看实测输入，再退到电池状态。
 sd_usb_present() {
-    local o="" v="" i="" st=""
-    sd_read1 "$SD_PS/usb/online" && o=$_sd_rv
-    [ -n "$o" ] || { sd_read1 "$SD_PS/usb/present" && o=$_sd_rv; }
-    case "$o" in
-        1|Y|y|yes|true)  return 0 ;;
-        0|N|n|no|false) return 1 ;;
-    esac
-    v=""; sd_read1 "$SD_PS/usb/voltage_now" && v=$_sd_rv
-    [ -n "$v" ] && sd_uv_norm "$v" && v=$_sd_rv
+    local o="" p v=0 vt i="" st=""
+    for p in "$SD_OPLUS_USB/online" "$SD_OPLUS_USB/present" "$SD_PS/usb/online" "$SD_PS/usb/present"; do
+        sd_read1 "$p" || continue
+        case "$_sd_rv" in
+            1|Y|y|yes|true)  return 0 ;;
+            0|N|n|no|false)  o=$_sd_rv ;;
+        esac
+    done
+    [ -n "$o" ] && return 1
+    for p in "$SD_OPLUS_USB/voltage_now" "$SD_PS/usb/voltage_now"; do
+        sd_read1 "$p" || continue
+        sd_uv_norm "$_sd_rv" || continue
+        vt=$_sd_rv
+        case "$vt" in ''|*[!0-9]*) continue ;; esac
+        if [ "$vt" -ge 4000000 ]; then
+            v=$vt
+            break
+        fi
+    done
     i=""; sd_chg_input_v && i=$_sd_rv
     case "$i" in -*) i=${i#-} ;; esac
-    case "$v" in ''|*[!0-9]*) v=0 ;; esac
     case "$i" in ''|*[!0-9]*) i=0 ;; esac
     [ "$v" -ge 4000000 ] && [ "$i" -ge 100000 ] && return 0
     st=""; sd_batt_status_v && st=$_sd_rv
@@ -1494,6 +1588,7 @@ sd_zone_in_scope() {
         noncore) sd_zone_is_core "$1" && return 1
                  sd_zone_is_shell "$1" && return 1
                  sd_zone_is_guarded "$1" && return 1
+                 sd_zone_is_hot_load "$1" && return 1
                  return 0 ;;
         *)       return 0 ;;
     esac
@@ -1775,7 +1870,7 @@ sd_spoof_unlink() {
 
 
 sd_spoof_apply() {
-    local scope="$1" celsius="$2" sentinel ms e z t n=0 fail=0 spd tf
+    local scope="$1" celsius="$2" sentinel ms e z t n=0 fail=0 spd tf lf
     case "$celsius" in
         ''|*[!0-9]*) sd_err thermal "伪温度参数非法: $celsius"; return 1 ;;
     esac
@@ -1821,6 +1916,9 @@ sd_spoof_apply() {
         [ "$_sd_cand" = 1 ] || _sd_spoof_fallback=1
     fi
 
+    lf="$SD_RUN/spoof.$scope.list"
+    : >"$lf" 2>/dev/null
+
     for e in $_sd_zones; do
         z=${e%%:*}
         t=${e#*:}
@@ -1834,6 +1932,8 @@ sd_spoof_apply() {
                 if [ "${#_sd_spoof_sample}" -lt 120 ]; then
                     if sd_zone_is_not_temp "$t"; then
                         _sd_spoof_sample="$_sd_spoof_sample ${t:-空}→非温度"
+                    elif sd_zone_is_hot_load "$t"; then
+                        _sd_spoof_sample="$_sd_spoof_sample ${t:-空}→热源跳过"
                     else
                         sd_zone_class "$t"
                         _sd_spoof_sample="$_sd_spoof_sample ${t:-空}→$_sd_zc"
@@ -1875,6 +1975,7 @@ sd_spoof_apply() {
         if mount -o bind "$tf" "$z/temp" 2>/dev/null \
            || mount --bind "$tf" "$z/temp" 2>/dev/null; then
             n=$((n + 1))
+            printf '%s\n' "$z" >>"$lf" 2>/dev/null
             sd_dbg thermal "  ok $(basename "$z") ($t) → ${celsius}℃（编码 $_sd_tu）"
         else
             fail=$((fail + 1))
@@ -1882,21 +1983,34 @@ sd_spoof_apply() {
         fi
     done
 
+    [ "$n" -gt 0 ] || rm -f "$lf" 2>/dev/null
     _sd_spoof_fail=$fail
     sd_info thermal "伪装 $scope → ${celsius}℃，命中 $n，失败 $fail，哨兵=$(basename "${sentinel:-none}")"
     [ "$n" -gt 0 ]
 }
 
 sd_spoof_clear_scope() {
-    local e z t n=0
+    local e z t n=0 lf="$SD_RUN/spoof.$1.list" done=" "
+    if [ -s "$lf" ]; then
+        while IFS= read -r z; do
+            [ -n "$z" ] || continue
+            case " $done " in *" $z "*) continue ;; esac
+            done="$done$z "
+            { umount "$z/temp" 2>/dev/null || umount -l "$z/temp" 2>/dev/null; } && n=$((n + 1))
+            sd_spoof_unlink "$z"
+        done <"$lf"
+    fi
     _sd_zones_ready
     for e in $_sd_zones; do
         z=${e%%:*}
         t=${e#*:}
         sd_zone_in_scope "$t" "$1" || continue
+        case " $done " in *" $z "*) continue ;; esac
+        done="$done$z "
         { umount "$z/temp" 2>/dev/null || umount -l "$z/temp" 2>/dev/null; } && n=$((n + 1))
         sd_spoof_unlink "$z"
     done
+    rm -f "$lf" 2>/dev/null
     sd_info thermal "撤销 $1 伪装，解除 $n 个节点"
 }
 
@@ -1907,7 +2021,7 @@ sd_spoof_clear() {
         { umount "${e%%:*}/temp" 2>/dev/null || umount -l "${e%%:*}/temp" 2>/dev/null; } \
             && n=$((n + 1))
     done
-    rm -f "$SD_RUN"/*.temp "$SD_RUN"/*.real 2>/dev/null
+    rm -f "$SD_RUN"/*.temp "$SD_RUN"/*.real "$SD_RUN"/spoof.*.list 2>/dev/null
     rm -f "$SD_SPOOF_DEF"/*.temp 2>/dev/null
     [ -n "$SD_SPOOF_DIR" ] && rm -f "$SD_SPOOF_DIR"/*.temp 2>/dev/null
     rmdir "$SD_SPOOF_DEF" 2>/dev/null
@@ -2619,7 +2733,7 @@ sd_transform() {
     # 源读不到（分区缺项、inode 已失效）属于环境问题，不是模块故障：静默跳过。
     # 以前这里会一路走到 sd_xf_* 返回非 0，然后记一条 E "改写失败"——那类机器
     # 每次开机都刷一批假错误，看起来像模块坏了，实际只是 ROM 里没有这份配置。
-    [ -r "$src" ] || return 0
+    [ -r "$src" ] || return 2
 
     bk="$SD_BACKUP$src"
     if [ ! -f "$bk" ]; then
@@ -3330,7 +3444,7 @@ sd_umount_module_mounts() {
     ' /proc/self/mountinfo 2>/dev/null |
     while IFS="$(printf '\t')" read -r _mp _root; do
         case "$_root" in
-            "$MODDIR"/*|"$SD_BACKUP"/*)
+            "${MODDIR:-/nonexistent}"/*|"${SD_BACKUP:-/nonexistent}"/*)
                 umount "$_mp" 2>/dev/null || umount -l "$_mp" 2>/dev/null
                 ;;
         esac
@@ -3515,20 +3629,33 @@ sd_scr_mark_bad() {
     printf '%s\n' "$p" >>"$SD_SCR_BAD" 2>/dev/null
 }
 
+_sd_scr_none_at=0
+
 sd_scr_node() {
+    local now p
     if [ -n "$SD_SCR_NODE" ]; then
-        [ "$SD_SCR_NODE" = none ] && return 1
-        [ -e "$SD_SCR_NODE" ] && return 0
-        SD_SCR_NODE=""
+        if [ "$SD_SCR_NODE" = none ]; then
+            _sd_uptime
+            now=${_sd_rv:-0}
+            case "$now" in ''|*[!0-9]*) now=0 ;; esac
+            if [ "$now" -ge "${_sd_scr_none_at:-0}" ] && [ $((now - ${_sd_scr_none_at:-0})) -lt 300 ]; then
+                return 1
+            fi
+            SD_SCR_NODE=""
+        else
+            [ -e "$SD_SCR_NODE" ] && return 0
+            SD_SCR_NODE=""
+        fi
     fi
-    local p
     for p in /sys/module/oplus_chg/parameters/ignore_screen_state \
              /sys/module/oplus_chg_v2/parameters/ignore_screen_state \
              /sys/module/oplus_charge/parameters/ignore_screen_state \
              /sys/module/oplus_chg/parameters/chg_ignore_screen_state ; do
-        [ -e "$p" ] && { SD_SCR_NODE=$p; return 0; }
+        [ -e "$p" ] && { SD_SCR_NODE=$p; _sd_scr_none_at=0; return 0; }
     done
     SD_SCR_NODE=none
+    _sd_uptime
+    _sd_scr_none_at=${_sd_rv:-0}
     return 1
 }
 
@@ -3614,7 +3741,7 @@ sd_scr_target() {
 
 # 返回值：0 成功；2 还没学到正常值；1 本机不支持
 sd_scr_apply() {
-    local tgt cur raw
+    local tgt cur raw back_raw back
     if sd_scr_node; then
         if [ ! -f "$SD_SCR_ORIG" ]; then
             sd_read1 "$SD_SCR_NODE" && printf '%s|%s\n' "$SD_SCR_NODE" "$_sd_rv" >"$SD_SCR_ORIG" 2>/dev/null
@@ -3667,8 +3794,16 @@ sd_scr_apply() {
     else
         printf '%s\n' "$tgt" >"$_sd_sf" 2>/dev/null || { sd_scr_mark_bad "$_sd_sf"; return 1; }
     fi
-    sd_scr_read_ma "$_sd_sf" || { sd_scr_mark_bad "$_sd_sf"; return 1; }
-    [ "$_sd_rv" -ge $((tgt * 8 / 10)) ] || { sd_scr_mark_bad "$_sd_sf"; return 1; }
+    sd_read1 "$_sd_sf" || { sd_scr_mark_bad "$_sd_sf"; return 1; }
+    back_raw=$_sd_rv
+    case "$back_raw" in ''|*[!0-9]*) sd_scr_mark_bad "$_sd_sf"; return 1 ;; esac
+    if [ "$back_raw" -gt 100000 ]; then back=$((back_raw / 1000)); else back=$back_raw; fi
+    if [ "$back" -lt $((tgt * 8 / 10)) ] || [ "$back" -gt $((tgt * 3)) ] || \
+       { [ "$_sd_unit" = ua ] && [ "$raw" -ge 100 ] && [ "$raw" -lt 20000 ] && [ "$back_raw" -gt 100000 ] && [ "$back_raw" -ge $((raw * 10)) ]; }; then
+        printf '%s\n' "$raw" >"$_sd_sf" 2>/dev/null
+        sd_scr_mark_bad "$_sd_sf"
+        return 1
+    fi
     _sd_scr_on=1; _sd_scr_way=fcc
     printf 'fcc\n' >"$SD_SCR_WAY" 2>/dev/null
     rm -f "$SD_SCR_FAIL" 2>/dev/null
@@ -3801,7 +3936,7 @@ sd_scr_tick() {
             sd_scr_active && sd_scr_release
             if [ "$_sd_screen_on" = 1 ]; then
                 # 状态变了记一条；一直不支持就每 30 分钟兜底一条。
-                now=$(date +%s)
+                _sd_now; now=$_sd_rv
                 if [ "$_sd_scr_log" != "fail" ] || \
                    [ $((now - ${_sd_scr_fail_at:-0})) -ge 1800 ]; then
                     sd_warn charge "亮屏快充：本机不支持（无屏幕状态参数，也没有支持的 FCC 节点；候选：$(sd_curr_report)）"
@@ -3829,7 +3964,7 @@ _sd_curr_unit() {
             ;;
     esac
     case "$p" in
-        */oplus_chg/*|*/input_current_limit|*/charger/current_max|*/bcc_current|*/bcc_max|*/normal_current_now) _sd_unit=ma ;;
+        */oplus_chg/*|*/input_current_limit|*/charger/current_max|*/bcc_current|*/bcc_max|*/normal_current_now|*/step_charging_current) _sd_unit=ma ;;
         *) _sd_unit=ua ;;
     esac
 }
@@ -3926,19 +4061,30 @@ sd_charge_tick() {
 # 同一个值、同一台机器，差别只在"谁写的"。所以这里只读不写。
 SD_COOL_NODE=""
 _sd_cool_none=0
+_sd_cool_none_at=0
 _sd_cool_log=""        # 上一次记下的档位；""=还没记过，none=本机没节点
 _sd_pwr_log=""
 _sd_pwr_cause=""
 
 sd_cool_node() {
-    local p
-    [ "$_sd_cool_none" = 1 ] && return 1
+    local p now
+    if [ "$_sd_cool_none" = 1 ]; then
+        _sd_uptime
+        now=${_sd_rv:-0}
+        case "$now" in ''|*[!0-9]*) now=0 ;; esac
+        if [ "$now" -ge "${_sd_cool_none_at:-0}" ] && [ $((now - ${_sd_cool_none_at:-0})) -lt 300 ]; then
+            return 1
+        fi
+        _sd_cool_none=0
+    fi
     if [ -n "$SD_COOL_NODE" ] && [ -e "$SD_COOL_NODE" ]; then return 0; fi
     for p in "$SD_OPLUS_CHG/cool_down" "$SD_OPLUS_CHG/oplus_cool_down" \
              /sys/class/oplus_chg/charger/cool_down; do
-        [ -e "$p" ] && { SD_COOL_NODE=$p; return 0; }
+        [ -e "$p" ] && { SD_COOL_NODE=$p; _sd_cool_none=0; _sd_cool_none_at=0; return 0; }
     done
     _sd_cool_none=1
+    _sd_uptime
+    _sd_cool_none_at=${_sd_rv:-0}
     return 1
 }
 
@@ -4040,7 +4186,9 @@ _sd_uf_ma=0
 _sd_uf_mv=0
 _sd_uf_val=0
 _sd_uf_miss=0
+_sd_uf_pmiss=0
 _sd_uf_clamp=0
+_sd_uf_soft_log_at=0
 _sd_uf_d=""
 _sd_uf_u=""
 _sd_uf_next=0
@@ -4175,64 +4323,114 @@ sd_uf_next() {
     return 0
 }
 
-sd_uf_cool() { printf '%s\n' "$(qc_up)" >"$SD_UF_COOL" 2>/dev/null; }
+sd_uf_cool() {
+    local s="${1:-300}"
+    case "$s" in ''|*[!0-9]*) s=300 ;; esac
+    [ "$s" -lt 10 ] && s=10
+    [ "$s" -gt 1800 ] && s=1800
+    printf '%s %s\n' "$(qc_up)" "$s" >"$SD_UF_COOL" 2>/dev/null
+}
 
 sd_uf_cool_ok() {
-    local t="" now
+    local t="" w="" now
     [ -f "$SD_UF_COOL" ] || return 0
-    read -r t 2>/dev/null <"$SD_UF_COOL"
-    t=${t%"$SD_CR"}
+    read -r t w 2>/dev/null <"$SD_UF_COOL"
+    t=${t%"$SD_CR"}; w=${w%"$SD_CR"}
     case "$t" in ''|*[!0-9]*) rm -f "$SD_UF_COOL" 2>/dev/null; return 0 ;; esac
+    case "$w" in ''|*[!0-9]*) w=300 ;; esac
+    [ "$w" -lt 10 ] && w=10
+    [ "$w" -gt 1800 ] && w=1800
     _sd_uptime
     now=${_sd_rv:-0}
     case "$now" in ''|*[!0-9]*) return 0 ;; esac
-    if [ "$now" -lt "$t" ] || [ $((now - t)) -ge 300 ]; then
+    if [ "$now" -lt "$t" ] || [ $((now - t)) -ge "$w" ]; then
         rm -f "$SD_UF_COOL" 2>/dev/null
         return 0
     fi
     return 1
 }
 
-# 握手慢的机型票值可能暂为 0 或过小：只退避 2 分钟再试，不写死 hold。
-sd_uf_soft() { printf '%s\n' "$(qc_up)" >"$SD_UF_SOFT" 2>/dev/null; }
+# 握手慢的机型票值会先给 0 或几百 mA：按场景退避（20s/120s）再试，不写死 hold。
+sd_uf_soft() {
+    local s="${1:-120}"
+    case "$s" in ''|*[!0-9]*) s=120 ;; esac
+    [ "$s" -lt 10 ] && s=10
+    [ "$s" -gt 600 ] && s=600
+    printf '%s %s\n' "$(qc_up)" "$s" >"$SD_UF_SOFT" 2>/dev/null
+}
 
 sd_uf_soft_ok() {
-    local t="" now
+    local t="" w="" now
     [ -f "$SD_UF_SOFT" ] || return 0
-    read -r t 2>/dev/null <"$SD_UF_SOFT"
-    t=${t%"$SD_CR"}
+    read -r t w 2>/dev/null <"$SD_UF_SOFT"
+    t=${t%"$SD_CR"}; w=${w%"$SD_CR"}
     case "$t" in ''|*[!0-9]*) rm -f "$SD_UF_SOFT" 2>/dev/null; return 0 ;; esac
+    case "$w" in ''|*[!0-9]*) w=120 ;; esac
+    [ "$w" -lt 10 ] && w=10
+    [ "$w" -gt 600 ] && w=600
     _sd_uptime
     now=${_sd_rv:-0}
     case "$now" in ''|*[!0-9]*) return 0 ;; esac
-    if [ "$now" -lt "$t" ] || [ $((now - t)) -ge 120 ]; then
+    if [ "$now" -lt "$t" ] || [ $((now - t)) -ge "$w" ]; then
         rm -f "$SD_UF_SOFT" 2>/dev/null
         return 0
     fi
     return 1
 }
 
+_sd_uf_soft_log() {
+    local now
+    _sd_uptime
+    now=${_sd_rv:-0}
+    case "$now" in ''|*[!0-9]*) now=0 ;; esac
+    if [ "${_sd_uf_soft_log_at:-0}" = 0 ] || [ "$now" -lt "${_sd_uf_soft_log_at:-0}" ] || \
+       [ $((now - ${_sd_uf_soft_log_at:-0})) -ge 600 ]; then
+        _sd_uf_soft_log_at=$now
+        sd_info charge "$1"
+    fi
+}
+
+sd_uf_vusb_ok() {
+    local p v seen=0
+    for p in "$SD_OPLUS_USB/voltage_now" "$SD_PS/usb/voltage_now"; do
+        [ -e "$p" ] || continue
+        sd_read1 "$p" || continue
+        case "${_sd_rv#-}" in ''|*[!0-9]*) continue ;; esac
+        sd_uv_norm "$_sd_rv" || continue
+        v=$_sd_rv
+        case "${v#-}" in ''|*[!0-9]*) continue ;; esac
+        seen=1
+        [ "$v" -ge 4000000 ] && return 0
+    done
+    [ "$seen" = 1 ] && return 1
+    return 0
+}
+
 sd_uf_release() {
-    local p="" orig="" u="" v
-    [ -f "$SD_UF_LEASE" ] || { _sd_uf_on=0; _sd_uf_ma=0; _sd_uf_miss=0; _sd_uf_clamp=0; return 0; }
+    local p="" orig="" u="" v cur_ok=0 cur=0
+    [ -f "$SD_UF_LEASE" ] || { _sd_uf_on=0; _sd_uf_ma=0; _sd_uf_miss=0; _sd_uf_pmiss=0; _sd_uf_clamp=0; return 0; }
     read -r p orig u <"$SD_UF_LEASE" 2>/dev/null
     case "$u" in ua|ma) _sd_uf_u=$u ;; *) _sd_uf_u="" ;; esac
     if sd_uf_locate "${p:-ufcs}"; then
-        # 先关 active 再写回原值，避免被仲裁弹回
-        [ -e "$_sd_uf_d/force_active" ] && printf '0\n' >"$_sd_uf_d/force_active" 2>/dev/null
+        # 先读当前票值再关 active，避免驱动在 deactivate 时把 force_val 清 0 导致跳过还原
         case "$orig" in
             ''|0|*[!0-9]*) ;;
             *)
-                if sd_uf_read "$_sd_uf_d" && [ "$_sd_uf_val" -gt "$orig" ]; then
-                    v=$orig
-                    [ "$_sd_uf_u" = ua ] && v=$((orig * 1000))
-                    printf '%s\n' "$v" >"$_sd_uf_d/force_val" 2>/dev/null
+                if sd_uf_read "$_sd_uf_d"; then
+                    cur_ok=1
+                    cur=$_sd_uf_val
                 fi
                 ;;
         esac
+        [ -e "$_sd_uf_d/force_active" ] && printf '0\n' >"$_sd_uf_d/force_active" 2>/dev/null
+        if [ "$cur_ok" = 1 ] && [ "$cur" -gt "$orig" ]; then
+            v=$orig
+            [ "$_sd_uf_u" = ua ] && v=$((orig * 1000))
+            printf '%s\n' "$v" >"$_sd_uf_d/force_val" 2>/dev/null
+        fi
     fi
     rm -f "$SD_UF_LEASE" "$SD_UF_STATE" 2>/dev/null
-    _sd_uf_on=0; _sd_uf_ma=0; _sd_uf_miss=0; _sd_uf_clamp=0; _sd_uf_u=""
+    _sd_uf_on=0; _sd_uf_ma=0; _sd_uf_miss=0; _sd_uf_pmiss=0; _sd_uf_clamp=0; _sd_uf_u=""
     [ -n "${1:-}" ] && sd_info charge "UFCS 交还：$1"
     return 0
 }
@@ -4240,27 +4438,28 @@ sd_uf_release() {
 sd_uf_engage() {
     local p="$1" orig=0
     _sd_uf_u=""
+    sd_uf_vusb_ok || return 1
     sd_uf_batt_mv || return 1
     sd_batt_real_v || return 1
     [ "$_sd_rv" -lt "$(sd_uf_tmax)" ] || return 1
     sd_uf_locate "$p" || return 1
     [ -w "$_sd_uf_d/force_val" ] || return 1
     if ! sd_uf_read "$_sd_uf_d"; then
-        sd_uf_soft
-        sd_info charge "UFCS 票值读不到，先不接管（2 分钟后重试）"
+        sd_uf_soft 120
+        _sd_uf_soft_log "UFCS 票值读不到，先不接管（2 分钟后重试）"
         return 1
     fi
     orig=$_sd_uf_val
     if [ "$orig" -lt 800 ] || [ "$orig" -gt 12000 ]; then
-        sd_uf_soft
-        sd_info charge "UFCS 票值 ${orig}mA 越界，先不接管（2 分钟后重试）"
+        sd_uf_soft 20
+        _sd_uf_soft_log "UFCS 票值 ${orig}mA 越界，先不接管（20 秒后重试）"
         return 1
     fi
     _sd_uf_ma=$orig
     [ "$_sd_uf_ma" -gt 6000 ] && _sd_uf_ma=6000
     if ! sd_uf_put "$_sd_uf_d" "$_sd_uf_ma"; then
         printf '1\n' >"$SD_UF_HOLD" 2>/dev/null
-        sd_uf_cool
+        sd_uf_cool 300
         sd_warn charge "UFCS 节点写不进，本次开机不再尝试"
         return 1
     fi
@@ -4270,7 +4469,7 @@ sd_uf_engage() {
        [ "$_sd_uf_val" -gt $(( _sd_uf_ma * 11 / 10 )) ]; then
         sd_uf_put "$_sd_uf_d" "$orig"
         printf '1\n' >"$SD_UF_HOLD" 2>/dev/null
-        sd_uf_cool
+        sd_uf_cool 300
         sd_warn charge "UFCS force_val 回读不一致（写 ${_sd_uf_ma}mA 读 ${_sd_uf_val}mA），本次开机不再尝试"
         return 1
     fi
@@ -4279,7 +4478,7 @@ sd_uf_engage() {
             printf '0\n' >"$_sd_uf_d/force_active" 2>/dev/null
             sd_uf_put "$_sd_uf_d" "$orig"
             printf '1\n' >"$SD_UF_HOLD" 2>/dev/null
-            sd_uf_cool
+            sd_uf_cool 300
             sd_warn charge "UFCS force_active 不可写或未生效，本次开机不再尝试"
             return 1
         fi
@@ -4287,7 +4486,9 @@ sd_uf_engage() {
     printf '%s %s %s\n' "$p" "$orig" "${_sd_uf_u:-ma}" >"$SD_UF_LEASE" 2>/dev/null
     _sd_uf_on=1
     _sd_uf_miss=0
+    _sd_uf_pmiss=0
     _sd_uf_clamp=0
+    _sd_uf_soft_log_at=0
     rm -f "$SD_UF_SOFT" 2>/dev/null
     printf '%s %s %s\n' "$p" "$_sd_uf_ma" "$(sd_uf_mv)" >"$SD_UF_STATE" 2>/dev/null
     sd_info charge "UFCS 接管：协议=$p 起点=${_sd_uf_ma}mA 目标=$(sd_uf_mv)mV"
@@ -4304,14 +4505,6 @@ sd_uf_tick() {
         read -r lp _lu_orig _lu_u <"$SD_UF_LEASE" 2>/dev/null
         case "$_lu_u" in ua|ma) _sd_uf_u=$_lu_u ;; esac
         sd_uf_auto || { sd_uf_release "已停用"; return 0; }
-        case "$p" in
-            ufcs|pps)
-                if [ "$p" != "$lp" ]; then
-                    sd_uf_release "协议转为 $p"
-                    return 0
-                fi ;;
-            *) sd_uf_release "协议转为 $p"; return 0 ;;
-        esac
         if [ "${_sd_screen_on:-1}" != 1 ]; then
             sd_uf_release "息屏交还"
             return 0
@@ -4320,7 +4513,7 @@ sd_uf_tick() {
         sd_batt_status_v
         case "$_sd_rv" in
             Charging) ;;
-            *) sd_uf_release "不在充电"; rm -f "$SD_UF_SOFT" 2>/dev/null; return 0 ;;
+            *) sd_uf_release "不在充电"; rm -f "$SD_UF_SOFT" 2>/dev/null; _sd_uf_soft_log_at=0; return 0 ;;
         esac
         if ! sd_batt_real_v; then
             sd_uf_release "读不到电池温度"
@@ -4329,9 +4522,27 @@ sd_uf_tick() {
         rv=$_sd_rv
         if [ "$rv" -ge "$(sd_uf_tmax)" ]; then
             sd_uf_release "电池 ${rv}℃"
-            sd_uf_cool
+            sd_uf_cool 300
             return 0
         fi
+        case "$p" in
+            ufcs|pps)
+                _sd_uf_pmiss=0
+                if [ "$p" != "$lp" ]; then
+                    sd_uf_release "协议转为 $p"
+                    return 0
+                fi ;;
+            unknown)
+                _sd_uf_pmiss=$(( ${_sd_uf_pmiss:-0} + 1 ))
+                if [ "$_sd_uf_pmiss" -lt 3 ]; then
+                    return 0
+                fi
+                sd_uf_release "协议转为 $p"
+                return 0 ;;
+            *)
+                sd_uf_release "协议转为 $p"
+                return 0 ;;
+        esac
         sd_uf_locate "$p" || { sd_uf_release "节点消失"; return 0; }
         if [ -e "$_sd_uf_d/force_active" ]; then
             if sd_uf_active_bit "$_sd_uf_d"; then
@@ -4340,12 +4551,12 @@ sd_uf_tick() {
                 _sd_uf_miss=$(( ${_sd_uf_miss:-0} + 1 ))
                 if [ "$_sd_uf_miss" -ge 3 ]; then
                     sd_uf_release "系统收回 force_active"
-                    sd_uf_cool
+                    sd_uf_cool 60
                     return 0
                 fi
                 if ! printf '1\n' >"$_sd_uf_d/force_active" 2>/dev/null; then
                     sd_uf_release "force_active 写不进"
-                    sd_uf_cool
+                    sd_uf_cool 300
                     return 0
                 fi
                 return 0
@@ -4396,7 +4607,7 @@ sd_uf_tick() {
     sd_batt_status_v
     case "$_sd_rv" in
         Charging) ;;
-        *) rm -f "$SD_UF_SOFT" 2>/dev/null; return 0 ;;
+        *) rm -f "$SD_UF_SOFT" 2>/dev/null; _sd_uf_soft_log_at=0; return 0 ;;
     esac
     [ -f "$SD_UF_HOLD" ] && return 0
     case "$p" in ufcs|pps) ;; *) return 0 ;; esac
@@ -4413,7 +4624,9 @@ sd_uf_tick() {
 sd_uf_recover() {
     rm -f "$SD_UF_HOLD" "$SD_UF_COOL" "$SD_UF_SOFT" 2>/dev/null
     _sd_uf_miss=0
+    _sd_uf_pmiss=0
     _sd_uf_clamp=0
+    _sd_uf_soft_log_at=0
     [ -f "$SD_UF_LEASE" ] && sd_uf_release "启动自检"
     return 0
 }
@@ -4499,7 +4712,7 @@ sd_unlock_tick() {
     done
 
     # HAL 可能过一轮又写回去，这里会再压 0；日志按分钟节流，免得刷屏。
-    now=$(date +%s)
+    _sd_now; now=$_sd_rv
     if [ "$n" -gt 0 ] && [ $((now - _sd_unlock_at)) -ge 60 ]; then
         sd_info charge "阶梯解锁：$n 个节点写 0（原值备份在 run/unlock.orig）"
         _sd_unlock_at=$now
@@ -4529,8 +4742,8 @@ _sd_chg_sig_v=""
 # 多数报 µV/µA，两者差 1000 倍。按量级归一：小于 20000 的先乘 1000，再看结果
 # 是否落在合理区间，避免把 0.03V（30000µV）这种空载值也乘上去。
 sd_uv_norm() {
-    local v="$1"
-    case "$v" in ''|*[!0-9-]*) _sd_rv=$v; return 1 ;; esac
+    local v="$1" a=${1#-}
+    case "$a" in ''|*[!0-9]*) _sd_rv=$v; return 1 ;; esac
     if [ "$v" -gt 0 ] && [ "$v" -lt 20000 ]; then
         local t=$((v * 1000))
         if [ "$t" -ge 100000 ] && [ "$t" -le 30000000 ]; then _sd_rv=$t; return 0; fi
@@ -4554,8 +4767,15 @@ _sd_chg_fmt() {
 # 日志里只写 imax 会让人以为一直卡在 2A。这里优先读实测值。
 sd_chg_input_v() {
     local chg="${1:-1}" online="${2:--1}" raw_imax="${3:-0}"
-    local p v abs best=0 babs=0
-    case "$raw_imax" in ''|*[!0-9-]*) raw_imax=0 ;; esac
+    local p v abs best=0 babs=0 norm_ok=0
+    case "${raw_imax#-}" in ''|*[!0-9]*) raw_imax=0 ;; esac
+    if [ "$online" != 0 ]; then
+        if [ "$raw_imax" -gt 0 ]; then
+            [ "$raw_imax" -lt 100000 ] && norm_ok=1
+        elif [ "$chg" = 1 ]; then
+            norm_ok=1
+        fi
+    fi
     for p in "$SD_OPLUS_USB/current_now" "$SD_PS/usb/current_now" "$SD_PS/usb/input_current_now" \
              "$SD_PS/usb/current_avg" "$SD_PS/usb_input/current_now" \
              "$SD_OPLUS_CHG/charger/current_now" "$SD_OPLUS_CHG/current_now" \
@@ -4563,12 +4783,10 @@ sd_chg_input_v() {
         [ -e "$p" ] || continue
         sd_read1 "$p" || continue
         v=$_sd_rv
-        case "$v" in ''|*[!0-9-]*) continue ;; esac
-        abs=$v; [ "$abs" -lt 0 ] && abs=$((-abs))
+        abs=${v#-}
+        case "$abs" in ''|*[!0-9]*) continue ;; esac
         [ "$abs" -eq 0 ] && continue
-        if [ "$online" != 0 ] && { [ "$chg" = 1 ] || [ "$raw_imax" -lt 100000 ]; }; then
-            sd_uv_norm "$abs" && abs=$_sd_rv
-        fi
+        [ "$norm_ok" = 1 ] && sd_uv_norm "$abs" && abs=$_sd_rv
         if [ "$abs" -gt "$babs" ]; then best=$abs; babs=$abs; fi
     done
     [ "$babs" -gt 0 ] && { _sd_rv=$best; return 0; }
@@ -4599,10 +4817,10 @@ sd_chg_current_v() {
                 ;;
         esac
         v=$_sd_rv
-        case "$v" in ''|*[!0-9-]*) continue ;; esac
+        abs=${v#-}
+        case "$abs" in ''|*[!0-9]*) continue ;; esac
         # 单位归一在这里做：有的机型 current_now 报 mA，有的报 µA。
         # 不归一的话 2500000 这道闸永远放行，normal 状态也会去写 cool_down。
-        abs=$v; [ "$abs" -lt 0 ] && abs=$((-abs))
         sd_uv_norm "$abs" && abs=$_sd_rv
         [ "$abs" -eq 0 ] && continue
         have=1
@@ -4628,13 +4846,13 @@ sd_chg_line_fill() {
     vusb=""; sd_read1 "$SD_OPLUS_USB/voltage_now" && vusb=$_sd_rv || { sd_read1 "$SD_PS/usb/voltage_now" && vusb=$_sd_rv; }
     imax=""; sd_read1 "$SD_OPLUS_USB/current_max" && imax=$_sd_rv || { sd_read1 "$SD_PS/usb/current_max" && imax=$_sd_rv; }
     raw_vmax=0; sd_read1 "$SD_OPLUS_USB/voltage_max" && raw_vmax=$_sd_rv || { sd_read1 "$SD_PS/usb/voltage_max" && raw_vmax=$_sd_rv; }
-    case "$raw_vmax" in ''|*[!0-9-]*) raw_vmax=0 ;; esac
-    raw_imax=${imax:-0}; case "$raw_imax" in ''|*[!0-9-]*) raw_imax=0 ;; esac
+    case "${raw_vmax#-}" in ''|*[!0-9]*) raw_vmax=0 ;; esac
+    raw_imax=${imax:-0}; case "${raw_imax#-}" in ''|*[!0-9]*) raw_imax=0 ;; esac
     online=-1
     for vp in "$SD_OPLUS_USB/online" "$SD_OPLUS_USB/present" "$SD_PS/usb/online" "$SD_PS/usb/present"; do
         sd_read1 "$vp" && { online=$_sd_rv; break; }
     done
-    case "$online" in ''|*[!0-9-]*) online=-1 ;; esac
+    case "${online#-}" in ''|*[!0-9]*) online=-1 ;; esac
     iusb=""; sd_chg_input_v "$chg" "$online" "$raw_imax" && iusb=$_sd_rv
     type=""; sd_read1 "$SD_OPLUS_USB/type" && type=$_sd_rv || { sd_read1 "$SD_PS/usb/type" && type=$_sd_rv; }
     rtype=""; sd_read1 "$SD_OPLUS_USB/real_type" && rtype=$_sd_rv || { sd_read1 "$SD_PS/usb/real_type" && rtype=$_sd_rv; }
@@ -4706,7 +4924,8 @@ sd_chg_line_fill() {
             ibm=$((ibm / 1000))
             sd_power_median "$ibm" "$pwc" && ibm=$_sd_rv
             case "$ibm" in ''|*[!0-9]*) ibm=0 ;; esac
-            pwk=$(( ibm * vpack / 1000000000 ))
+            case "$vpack" in ''|*[!0-9]*) vpack=0 ;; esac
+            pwk=$(( ibm * (vpack / 1000) / 1000000 ))
         fi
 
         usbk=-1
@@ -4940,7 +5159,7 @@ sd_tier_report() {
 sd_chg_snapshot() {
     local charging="${1:-0}" line st now why key
     [ "${_sd_lv:-0}" -ge 1 ] || return 0
-    now=$(date +%s)
+    _sd_now; now=$_sd_rv
     # 插拔的瞬间必须记下来，只有"状态没变"时才按 30s 节流
     if [ "$charging" = "${_sd_chg_last_chg:-x}" ] && [ "$charging" != 1 ] && \
        [ $((now - _sd_chg_scan)) -lt 30 ]; then
@@ -4974,6 +5193,112 @@ sd_chg_snapshot() {
     _sd_chg_key=$key
     _sd_chg_last=$line
     _sd_chg_at=$now
+}
+
+_sd_pd_miss=0
+_sd_pd_prev=-1
+_sd_pd_low=0
+_sd_pd_vband=0
+_sd_pd_vprev=0
+_sd_pd_drop_at=0
+_sd_pd_vdrop_at=0
+
+sd_pwr_drop_watch() {
+    local st="" vbat="" ibat="" vpack_mv=0 ibat_ma=0 pb=0 prev="${_sd_pd_prev:--1}"
+    local vusb="" vusb_mv=0 band=0 pband="${_sd_pd_vband:-0}" pv="${_sd_pd_vprev:-0}"
+    local now=0 bt="" cool="" imax="" ufs="" p="" cells=1 vp_d=0 vn_d=0
+
+    [ "${_sd_lv:-0}" -ge 1 ] || return 0
+    sd_batt_status_v && st=$_sd_rv
+    case "$st" in
+        *Charging*) _sd_pd_miss=0 ;;
+        *)
+            _sd_pd_miss=$(( ${_sd_pd_miss:-0} + 1 ))
+            if [ "$_sd_pd_miss" -ge 2 ]; then
+                _sd_pd_prev=-1; _sd_pd_low=0; _sd_pd_vband=0; _sd_pd_vprev=0
+            fi
+            return 0 ;;
+    esac
+
+    for p in "$SD_OPLUS_USB/voltage_now" "$SD_PS/usb/voltage_now"; do
+        sd_read1 "$p" || continue
+        sd_uv_norm "$_sd_rv" || continue
+        case "$_sd_rv" in ''|*[!0-9]*) continue ;; esac
+        [ "$_sd_rv" -gt 0 ] && { vusb=$_sd_rv; break; }
+    done
+    if [ -n "$vusb" ]; then
+        vusb_mv=$((vusb / 1000))
+        if [ "$vusb_mv" -ge 10000 ]; then band=3
+        elif [ "$vusb_mv" -ge 7000 ]; then band=2
+        elif [ "$vusb_mv" -ge 4000 ]; then band=1
+        fi
+    fi
+    if [ "$band" -ge 1 ] && [ "$pband" -ge 2 ] && [ "$band" -lt "$pband" ]; then
+        _sd_now; now=$_sd_rv
+        if [ "${_sd_pd_vdrop_at:-0}" -eq 0 ] || [ "$now" -lt "${_sd_pd_vdrop_at:-0}" ] || [ $((now - _sd_pd_vdrop_at)) -ge 30 ]; then
+            _sd_pd_vdrop_at=$now
+            sd_read1 "$SD_OPLUS_CHG/cool_down" && cool=$_sd_rv
+            sd_batt_temp_v && bt=$_sd_rv
+            for p in "$SD_OPLUS_USB/current_max" "$SD_PS/usb/current_max"; do
+                sd_read1 "$p" || continue
+                sd_uv_norm "$_sd_rv" || continue
+                case "$_sd_rv" in ''|*[!0-9]*) continue ;; esac
+                [ "$_sd_rv" -gt 0 ] && { imax=$((_sd_rv / 1000)); break; }
+            done
+            vp_d=$(( (pv + 50000) / 100000 ))
+            vn_d=$(( (vusb + 50000) / 100000 ))
+            [ -f "$SD_UF_LEASE" ] && ufs=on || ufs=off
+            sd_warn charge "输入降档 $((vp_d / 10)).$((vp_d % 10))V→$((vn_d / 10)).$((vn_d % 10))V imax=${imax:-?}mA batt=${bt:-?}℃ cool=${cool:-?} uf=$ufs"
+        fi
+    fi
+    if [ "$band" -ge 1 ]; then
+        _sd_pd_vband=$band
+        _sd_pd_vprev=$vusb
+    fi
+
+    sd_ps_attr_v voltage_now && vbat=$_sd_rv
+    sd_chg_current_v && ibat=$_sd_rv
+    [ -n "$vbat" ] && [ -n "$ibat" ] || return 0
+    sd_uv_norm "$vbat" && vbat=$_sd_rv
+    case "$vbat" in ''|*[!0-9]*) return 0 ;; esac
+    case "${ibat#-}" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$ibat" -lt 0 ] && ibat=$((-ibat))
+    ibat_ma=$((ibat / 1000))
+    vpack_mv=$((vbat / 1000))
+    sd_cells_resolve && cells=$_sd_rv
+    sd_volt_pack "$vpack_mv" "$cells"
+    vpack_mv=$_sd_rv
+    case "$vpack_mv" in ''|*[!0-9]*) return 0 ;; esac
+    pb=$(( (ibat_ma * vpack_mv) / 1000000 ))
+    _sd_pd_prev=$pb
+
+    if [ "$pb" -lt 4 ] && [ "$prev" -ge 12 ]; then
+        _sd_now; now=$_sd_rv
+        if [ "${_sd_pd_drop_at:-0}" -eq 0 ] || [ "$now" -lt "${_sd_pd_drop_at:-0}" ] || [ $((now - _sd_pd_drop_at)) -ge 30 ]; then
+            _sd_pd_drop_at=$now
+            sd_read1 "$SD_OPLUS_CHG/cool_down" && cool=$_sd_rv
+            sd_batt_temp_v && bt=$_sd_rv
+            for p in "$SD_OPLUS_USB/current_max" "$SD_PS/usb/current_max"; do
+                sd_read1 "$p" || continue
+                sd_uv_norm "$_sd_rv" || continue
+                case "$_sd_rv" in ''|*[!0-9]*) continue ;; esac
+                [ "$_sd_rv" -gt 0 ] && { imax=$((_sd_rv / 1000)); break; }
+            done
+            if [ -n "$vusb" ]; then
+                vn_d=$(( (vusb + 50000) / 100000 ))
+                vusb="$((vn_d / 10)).$((vn_d % 10))V"
+            else
+                vusb="?V"
+            fi
+            [ -f "$SD_UF_LEASE" ] && ufs=on || ufs=off
+            sd_warn charge "掉功率 ${prev}W→${pb}W vusb=$vusb imax=${imax:-?}mA batt=${bt:-?}℃ cool=${cool:-?} uf=$ufs"
+        fi
+        _sd_pd_low=1
+    elif [ "$pb" -ge 12 ] && [ "${_sd_pd_low:-0}" = 1 ]; then
+        _sd_pd_low=0
+        sd_info charge "功率恢复 ${pb}W"
+    fi
+    return 0
 }
 
 SD_MCFR_KEY=match_content_frame_rate
@@ -5022,20 +5347,19 @@ sd_hz_hard() { [ "$(sd_state_get hz_hard 0)" = "1" ]; }
 _hz_peak=""
 _hz_min=""
 sd_hz_readpair() {
-    local k v out
+    local out kv
     _hz_peak=""
     _hz_min=""
     command -v settings >/dev/null 2>&1 || return 1
     out=$(settings list system 2>/dev/null)
     if [ -n "$out" ]; then
-        while IFS='=' read -r k v; do
-            case "$k" in
-                peak_refresh_rate) _hz_peak=$v ;;
-                min_refresh_rate)  _hz_min=$v ;;
-            esac
-        done <<EOF
-$out
-EOF
+        kv=$(printf '%s\n' "$out" | tr -d '\r' | awk -F= '
+            $1=="peak_refresh_rate" { p=$2 }
+            $1=="min_refresh_rate"  { m=$2 }
+            END { printf "%s|%s\n", p, m }
+        ')
+        _hz_peak=${kv%%|*}
+        _hz_min=${kv#*|}
     else
         _hz_peak=$(settings get system peak_refresh_rate 2>/dev/null | tr -d '\r')
         _hz_min=$(settings get system min_refresh_rate 2>/dev/null | tr -d '\r')
@@ -5352,7 +5676,7 @@ sd_power_median() {
     local raw="$1" code="$2" now t c v tmp n sorted mid
     _sd_rv=""
     case "$raw" in ''|*[!0-9-]*) return 1 ;; esac
-    now=$(date +%s)
+    _sd_now; now=$_sd_rv
     tmp="$SD_RUN/power.tmp.$$"
     : >"$tmp" 2>/dev/null || return 1
     if [ -f "$SD_PWR_HIST" ]; then
@@ -5494,7 +5818,7 @@ sd_power_json() {
 SD_DESC_LAST="$SD_RUN/desc.last"
 
 sd_desc_text() {
-    local mode t
+    local mode t hz n
     [ "$_sd_st_loaded" = 1 ] || sd_state_load
     mode=${_st_temp_mode:-off}
     [ "$mode" = dyn ] && mode=static
@@ -5716,9 +6040,9 @@ sd_diag() {
         printf '# 带 * 的温区表示 temp 已被 bind mount 顶成固定值（系统读到的不是真实温度）\n'
     } | tee "$f" 2>/dev/null
 
-    t0=$(date '+%s')
+    _sd_now; t0=$_sd_rv
     while :; do
-        i=$(( $(date '+%s') - t0 ))
+        _sd_now; i=$((_sd_rv - t0))
         [ "$i" -ge "$dur" ] && break
 
         sd_batt_status_v; st=$_sd_rv

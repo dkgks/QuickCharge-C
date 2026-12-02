@@ -451,6 +451,141 @@ mv -f "$BASE/mod/broken.prop" "$BASE/mod/module.prop"
 run_qc 'MODDIR="'"$BASE/mod"'"; sd_sync_desc'
 chk "缺 id/name 时 sd_sync_desc 拒绝重写" "$(tr -d '\r\n' <"$BASE/mod/module.prop")" "description=only"
 
+echo "[14] noncore 排除热源 + spoof 清单撤销 + hot_cutoff 不重挂"
+setup
+chk "noncore 排除 pa 热源" "$(run_qc 'sd_zone_in_scope rf_pa noncore && echo yes || echo no')" "no"
+chk "noncore 排除 wifi 热源" "$(run_qc 'sd_zone_in_scope wifi_therm noncore && echo yes || echo no')" "no"
+mkz thermal_zone0 battery 34000 0
+mkz thermal_zone1 bms 35000 0
+out=$(run_qc '
+    export SD_SPOOF_DIR="$SD_DATA/spoof"
+    mount() { [ "$1" = "-o" ] && cp -f "$3" "$4" || cp -f "$2" "$3"; }
+    umount() { [ "$1" = "-l" ] && shift; printf "%s\n" "$1" >>"$SD_DATA/umounts.log"; return 0; }
+    sd_spoof_apply core 45 >/dev/null
+    : >"$SD_DATA/umounts.log"
+    has_list=$(test -s "$SD_RUN/spoof.core.list" && echo yes || echo no)
+    sd_spoof_clear_scope core
+    left_list=$(test -e "$SD_RUN/spoof.core.list" && echo yes || echo no)
+    u_cnt=$(grep -c "thermal_zone1/temp" "$SD_DATA/umounts.log" 2>/dev/null || echo 0)
+    printf "%s:%s:%s" "$has_list" "$left_list" "$u_cnt"
+')
+chk "core fallback 清单落盘并精确撤销一次" "$out" "yes:no:1"
+
+setup
+mkz thermal_zone0 cpu-0 40000 0
+setb temp 46000
+printf 'temp_mode=static\nshell_temp=30\ncore_temp=45\nhot_cutoff=45\nlog_level=2\n' >"$BASE/data/state.conf"
+out=$(run_qc '
+    export SD_SPOOF_DIR="$SD_DATA/spoof"
+    mount() { [ "$1" = "-o" ] && cp -f "$3" "$4" || cp -f "$2" "$3"; }
+    umount() { return 0; }
+    sd_spoof_apply core 45 >/dev/null
+    sd_hot_cutoff_chk
+    test -e "$SD_RUN/spoof.core.list" && echo remounted || echo cleared
+')
+chk "hot_cutoff 撤销 core 后不重挂" "$out" "cleared"
+
+echo "[15] sd_transform 不可读返回 2 + 负缓存 300s TTL + 亮屏回写上限恢复"
+setup
+chk "sd_transform 不可读源返回 2" "$(run_qc 'sd_transform "'"$BASE/missing.xml"'" "'"$BASE/out.xml"'"; printf "%s" "$?"')" "2"
+setup; rm -f "$ROOT/oplus/battery/cool_down"
+out=$(run_qc '
+    SD_UPTIME=1000
+    sd_cool_node && r1=hit || r1=miss
+    printf "0\n" >"$SD_OPLUS_CHG/cool_down"
+    SD_UPTIME=1100
+    sd_cool_node && r2=hit || r2=miss
+    SD_UPTIME=1350
+    sd_cool_node && r3=hit || r3=miss
+    printf "%s:%s:%s" "$r1" "$r2" "$r3"
+')
+chk "sd_cool_node 负缓存 300s TTL 重探" "$out" "miss:miss:hit"
+
+setup; mkdir -p "$BASE/data/run" "$ROOT/oplus_chg/battery"
+SC=$ROOT/oplus_chg/battery/step_charging_current
+printf '1000\n' >"$SC"
+chk "step_charging_current 识别为 mA" "$(run_qc '_sd_curr_unit "'"$SC"'" 0; printf "%s" "$_sd_unit"')" "ma"
+setup; mkdir -p "$BASE/data/run" "$ROOT/ps/battery"
+printf '2000\n' >"$BASE/data/run/fcc.norm"
+printf '50\n' >"$ROOT/ps/battery/constant_charge_current_max"
+out=$(run_qc '
+    SD_CURR_NODES="'"$ROOT/ps/battery/constant_charge_current_max"'"
+    _sd_screen_on=1
+    _r_cnt=0
+    sd_read1() {
+        case "$1" in
+            *constant_charge_current_max)
+                _r_cnt=$((_r_cnt + 1))
+                if [ "$_r_cnt" -ge 3 ]; then _sd_rv=9000000; else _sd_rv=50; fi
+                return 0 ;;
+        esac
+        return 1
+    }
+    sd_scr_apply
+    rc=$?
+    printf "%s:%s:%s" "$rc" "$(tr -d " \r\n" <"'"$ROOT/ps/battery/constant_charge_current_max"'")" "$(grep -c constant_charge_current_max "$SD_SCR_BAD" 2>/dev/null || echo 0)"
+')
+chk "sd_scr_apply 回读越界(>3*tgt) 恢复原值并标坏" "$out" "1:50:1"
+
+echo "[16] ColorOS usb 回退 + 14000uA 涓流不放大 + 掉功率/降档监听 + sd_hz_readpair"
+setup
+mkdir -p "$ROOT/ps/usb" "$ROOT/oplus/usb"
+printf '0\n' >"$ROOT/ps/usb/voltage_now"
+printf '9000000\n' >"$ROOT/oplus/usb/voltage_now"
+printf '500000\n' >"$ROOT/oplus/usb/current_now"
+chk "sd_usb_present 跳过 ps 假 0 命中 oplus_usb" \
+    "$(run_qc 'SD_OPLUS_USB="'"$ROOT/oplus/usb"'"; sd_usb_present && echo yes || echo no')" "yes"
+
+setup
+mkdir -p "$ROOT/oplus/usb"
+printf '14000\n' >"$ROOT/oplus/usb/current_now"
+chk "14000uA 涓流在 raw_imax=2000000 下不被放大为 14A" \
+    "$(run_qc 'SD_OPLUS_USB="'"$ROOT/oplus/usb"'"; sd_chg_input_v 1 1 2000000 && printf "%s" "$_sd_rv"')" "14000"
+
+setup
+mkdir -p "$ROOT/oplus/usb"
+printf '9000000\n' >"$ROOT/oplus/usb/voltage_now"
+printf '2000000\n' >"$ROOT/oplus/usb/current_max"
+printf '4000000\n' >"$ROOT/ps/battery/voltage_now"
+printf -- '-6000000\n' >"$ROOT/ps/battery/current_now"
+out=$(run_qc '
+    SD_OPLUS_USB="'"$ROOT/oplus/usb"'"
+    sd_pwr_drop_watch
+    printf "5000000\n" >"$SD_OPLUS_USB/voltage_now"
+    printf -- "-500000\n" >"$SD_PS/battery/current_now"
+    sd_pwr_drop_watch
+    printf -- "-5000000\n" >"$SD_PS/battery/current_now"
+    sd_pwr_drop_watch
+    printf "%s:%s:%s" \
+        "$(grep -c "输入降档" "$SD_LOG" 2>/dev/null || echo 0)" \
+        "$(grep -c "掉功率" "$SD_LOG" 2>/dev/null || echo 0)" \
+        "$(grep -c "功率恢复" "$SD_LOG" 2>/dev/null || echo 0)"
+')
+chk "掉功率/输入降档/功率恢复各记 1 条" "$out" "1:1:1"
+
+out=$(run_qc '
+    settings() { printf "peak_refresh_rate=120.0\r\nmin_refresh_rate=60.0\r\n"; }
+    sd_hz_readpair
+    printf "%s:%s" "$_hz_peak" "$_hz_min"
+')
+chk "sd_hz_readpair 剥离 CR 正确读出峰值/最小刷新率" "$out" "120.0:60.0"
+
+out=$(run_qc '
+    hz=keep; n=keep
+    sd_desc_text >/dev/null
+    printf "%s:%s" "$hz" "$n"
+')
+chk "sd_desc_text 不泄漏全局 hz/n" "$out" "keep:keep"
+
+setup
+mkdir -p "$ROOT/oplus/usb" "$ROOT/ps/usb"
+printf '9000000\n' >"$ROOT/oplus/usb/voltage_now"
+printf '2000\n' >"$ROOT/oplus/usb/current_max"
+printf '500000\n' >"$ROOT/ps/usb/current_max"
+out=$(run_qc 'SD_OPLUS_USB="'"$ROOT/oplus/usb"'"; sd_check | grep -E "输入" | tr -s " "')
+echo "$out" | grep -q '9.00V' && echo "$out" | grep -q '上限 2.00A' \
+    && ok "sd_check 优先读 oplus_usb/current_max 并归一 mA" || bad "sd_check 输入三件套错: $out"
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

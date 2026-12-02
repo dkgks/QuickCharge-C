@@ -1012,6 +1012,139 @@ chk "检测到 /proc/shell-temp 漂移后重写回 25000" "$(cat "$ROOT/proc/she
 has "漂移重抓后 shell.state 保持 ok=1" "ok=1 why=ok " "$BASE/data/run/shell.state"
 daemon_stop
 
+echo "[31] Scheme B C 侧对等回归：manifest 撤销 / hot_cutoff 不重挂 / noncore 热源 / UFCS / 涓流 / 掉功率"
+# 31a. spoof.<scope>.list 撤销 fallback 节点 + hot_cutoff 不重挂（含 core+noncore 同时配置）
+setup
+rm -rf "$(z thermal_zone2)"
+state static 30 42 38
+printf 'hot_cutoff=45\n' >>"$BASE/data/state.conf"
+screen_on
+daemon_start
+sleep 4
+chk "core+noncore 落盘后 bms=38000" "$(val "$(z thermal_zone7)/temp")" "38000"
+[ -s "$BASE/data/run/spoof.core.list" ] && ok "生成 spoof.core.list 清单" || bad "未生成 spoof.core.list"
+[ -s "$BASE/data/run/spoof.noncore.list" ] && ok "生成 spoof.noncore.list 清单" || bad "未生成 spoof.noncore.list"
+printf '46000\n' >"$ROOT/sys/class/power_supply/battery/temp"
+printf '46000\n' >"$(z thermal_zone0)/temp"
+sleep 7
+chk "hot_cutoff 按清单撤销 fallback/noncore 挂载 bms=34500" "$(val "$(z thermal_zone7)/temp")" "34500"
+[ ! -e "$BASE/data/run/spoof.core.list" ] && ok "撤销后清理 spoof.core.list" || bad "未清理 spoof.core.list"
+[ ! -e "$BASE/data/run/spoof.noncore.list" ] && ok "撤销后清理 spoof.noncore.list" || bad "未清理 spoof.noncore.list"
+sleep 6
+chk "hot_cutoff 期间不重挂 bms=34500" "$(val "$(z thermal_zone7)/temp")" "34500"
+daemon_stop
+
+# 31b. noncore 排除 pa 及 is_hot_load 热源（含非 board 命名热源）
+setup
+state static 30 off 30
+mkz thermal_zone8 wlan_tz 47000
+mkz thermal_zone9 foo-pa  48000
+screen_on
+daemon_start
+sleep 4
+chk "pa 不被 noncore 伪装"             "$(val "$(z thermal_zone4)/temp")" "39000"
+chk "wlan_tz(热源) 不被 noncore 伪装"  "$(val "$(z thermal_zone8)/temp")" "47000"
+chk "foo-pa(热源) 不被 noncore 伪装"   "$(val "$(z thermal_zone9)/temp")" "48000"
+chk "bms 仍被 noncore 伪装"            "$(val "$(z thermal_zone7)/temp")" "30000"
+daemon_stop
+
+# 31c. vusb < 4V 静默跳过不写 ufcs.soft/日志，升压后立即接管 + uf_release 写回原值
+setup
+state charge 30
+mkdir -p "$ROOT/proc/oplus-votable/UFCS_CURR" \
+         "$ROOT/sys/class/oplus_mms/ufcs" \
+         "$ROOT/sys/class/oplus_mms/pps" \
+         "$ROOT/sys/class/oplus_mms/vooc" \
+         "$ROOT/sys/class/oplus_mms/pd"
+for _mp in ufcs pps vooc pd; do
+    printf '0\n' >"$ROOT/sys/class/oplus_mms/$_mp/item_id"
+    printf '0\n' >"$ROOT/sys/class/oplus_mms/$_mp/data"
+done
+printf '1\n'       >"$ROOT/sys/class/oplus_mms/ufcs/data"
+printf '0\n'       >"$ROOT/proc/oplus-votable/UFCS_CURR/force_val"
+printf '0\n'       >"$ROOT/proc/oplus-votable/UFCS_CURR/force_active"
+printf '0\n'       >"$ROOT/sys/class/power_supply/usb/voltage_now"
+printf '7600000\n' >"$ROOT/sys/class/power_supply/battery/voltage_now"
+screen_on
+daemon_start
+sleep 4
+chk "vusb<4V 不接管 force_active=0" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "0"
+[ ! -f "$BASE/data/run/ufcs.soft" ] && ok "vusb<4V 不写 ufcs.soft" || bad "vusb<4V 误写 ufcs.soft"
+nhas "vusb<4V 静默跳过不写退避日志" "UFCS 票值" "$BASE/data/log.txt"
+printf '8850000\n' >"$ROOT/sys/class/power_supply/usb/voltage_now"
+printf '1500000\n' >"$ROOT/proc/oplus-votable/UFCS_CURR/force_val"
+sleep 4
+chk "vusb 恢复 8.85V 后不被退避阻塞立即接管" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "1"
+daemon_stop
+chk "uf_release 退出归零 force_active=0" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "0"
+chk "uf_release 恢复原票值 1500000" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_val")" "1500000"
+
+# 31d. unknown 协议抖动容忍 2 拍，但期间仍必须响应 ufcs_t 超温熔断
+setup
+state charge 30
+mkdir -p "$ROOT/proc/oplus-votable/UFCS_CURR" \
+         "$ROOT/sys/class/oplus_mms/ufcs" \
+         "$ROOT/sys/class/oplus_mms/pps" \
+         "$ROOT/sys/class/oplus_mms/vooc" \
+         "$ROOT/sys/class/oplus_mms/pd"
+for _mp in ufcs pps vooc pd; do
+    printf '0\n' >"$ROOT/sys/class/oplus_mms/$_mp/item_id"
+    printf '0\n' >"$ROOT/sys/class/oplus_mms/$_mp/data"
+done
+printf '1\n'       >"$ROOT/sys/class/oplus_mms/ufcs/data"
+printf '1500000\n' >"$ROOT/proc/oplus-votable/UFCS_CURR/force_val"
+printf '0\n'       >"$ROOT/proc/oplus-votable/UFCS_CURR/force_active"
+printf '8850000\n' >"$ROOT/sys/class/power_supply/usb/voltage_now"
+printf '7600000\n' >"$ROOT/sys/class/power_supply/battery/voltage_now"
+printf '34000\n'   >"$ROOT/sys/class/power_supply/battery/temp"
+screen_on
+daemon_start
+sleep 4
+chk "unknown 测试前置接管 force_active=1" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "1"
+printf '0\n'       >"$ROOT/sys/class/oplus_mms/ufcs/data"
+printf 'Unknown\n' >"$ROOT/sys/class/power_supply/usb/type"
+sleep 2
+[ -f "$BASE/data/run/ufcs.lease" ] && ok "unknown 短暂抖动保持租约" || bad "unknown 首拍即误交还"
+printf '43000\n'   >"$ROOT/sys/class/power_supply/battery/temp"
+sleep 4
+[ ! -f "$BASE/data/run/ufcs.lease" ] && ok "unknown 抖动期间超温立即交还" || bad "unknown 抖动绕过了 ufcs_t 温控"
+[ -f "$BASE/data/run/ufcs.cool" ] && ok "超温交还写入 ufcs.cool" || bad "超温交还未写 ufcs.cool"
+has "超温交还记电池温度" "UFCS 交还：电池 43℃" "$BASE/data/log.txt"
+daemon_stop
+
+# 31e. 14000µA 涓流在 µA 驱动（raw_imax>=100000）上不误放大为 14A/70W
+setup
+state static 30
+printf 'Charging\n' >"$ROOT/sys/class/power_supply/battery/status"
+printf '1\n'        >"$ROOT/sys/class/power_supply/usb/online"
+printf '5000000\n'  >"$ROOT/sys/class/power_supply/usb/voltage_now"
+printf '2000000\n'  >"$ROOT/sys/class/power_supply/usb/current_max"
+printf '14000\n'    >"$ROOT/sys/class/power_supply/usb/current_now"
+out=$(run chg)
+echo "$out" | grep -q 'iusb=0.01A' && ok "14000µA 涓流不误放大（iusb=0.01A）" || bad "14000µA 误放大：$out"
+echo "$out" | grep -q 'pin=0.1W'   && ok "14000µA 功率不误放大（pin=0.1W）"  || bad "14000µA 功率误放大：$out"
+
+# 31f. pwr_drop_watch 2 秒切片记录 掉功率 / 输入降档 / 功率恢复
+setup
+state static 30
+sed -i 's/^log_level=.*/log_level=2/' "$BASE/data/state.conf"
+printf 'Charging\n'   >"$ROOT/sys/class/power_supply/battery/status"
+printf '9000000\n'    >"$ROOT/sys/class/power_supply/usb/voltage_now"
+printf '4200000\n'    >"$ROOT/sys/class/power_supply/battery/voltage_now"
+printf -- '-5000000\n' >"$ROOT/sys/class/power_supply/battery/current_now"
+screen_on
+daemon_start
+sleep 3
+printf '5100000\n'    >"$ROOT/sys/class/power_supply/usb/voltage_now"
+printf -- '-500000\n' >"$ROOT/sys/class/power_supply/battery/current_now"
+sleep 4
+has "pwr_drop_watch 记录输入降档" "W \[charge\] 输入降档：9V → 5V" "$BASE/data/log.txt"
+has "pwr_drop_watch 记录掉功率"   "W \[charge\] 掉功率：" "$BASE/data/log.txt"
+printf -- '-4000000\n' >"$ROOT/sys/class/power_supply/battery/current_now"
+sleep 4
+has "pwr_drop_watch 记录功率恢复" "I \[charge\] 功率恢复：" "$BASE/data/log.txt"
+daemon_stop
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

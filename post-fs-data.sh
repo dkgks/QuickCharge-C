@@ -109,10 +109,10 @@ fi
 
 if [ "$need" = 1 ]; then
     sd_umount_overrides
-    t0=$(date +%s)
+    _sd_now; t0=$_sd_rv
     qc_phase build
     sd_build_overrides
-    t1=$(date +%s)
+    _sd_now; t1=$_sd_rv
     [ $((t1 - t0)) -gt 10 ] && sd_warn boot "配置生成耗时 $((t1 - t0))s 偏长（本阶段有超时限制）"
 fi
 

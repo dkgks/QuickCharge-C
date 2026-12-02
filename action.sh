@@ -275,23 +275,23 @@ sd_set_temp() {
     fi
     case "$mode" in
         off)
+            sd_state_set temp_mode off || { echo "写入 state.conf 失败" >&2; return 1; }
+            sd_state_set off_manual 1 || { echo "写入 state.conf 失败" >&2; return 1; }
             sd_shell_emul 0
-            sd_state_set temp_mode off
-            sd_state_set off_manual 1
             sd_info cmd "温度模式 → off"
             echo "温度模式 -> off" ;;
         static)
-            sd_state_set shell_temp "$t"
-            [ -n "${2:-}" ] && sd_state_set shell_temp_manual 1
-            sd_state_set temp_mode static
-            sd_state_set off_manual 0
+            sd_state_set shell_temp "$t" || { echo "写入 state.conf 失败" >&2; return 1; }
+            [ -n "${2:-}" ] && { sd_state_set shell_temp_manual 1 || { echo "写入 state.conf 失败" >&2; return 1; }; }
+            sd_state_set temp_mode static || { echo "写入 state.conf 失败" >&2; return 1; }
+            sd_state_set off_manual 0 || { echo "写入 state.conf 失败" >&2; return 1; }
             _sd_emul_last=""
             sd_shell_emul "$t"
             sd_info cmd "温度模式 → static ${t}℃"
             echo "温度模式 -> static ${t}℃" ;;
         charge)
-            sd_state_set temp_mode charge
-            sd_state_set off_manual 0
+            sd_state_set temp_mode charge || { echo "写入 state.conf 失败" >&2; return 1; }
+            sd_state_set off_manual 0 || { echo "写入 state.conf 失败" >&2; return 1; }
             sd_batt_status_v
             case "$_sd_rv" in
                 Charging|Full) sd_shell_emul "$t" ;;
@@ -305,11 +305,22 @@ sd_set_temp() {
 }
 
 sd_set_scope() {
-    local scope="$1" v="$2" label e zn
+    local scope="$1" v="$2" label e zn other ov bv
     [ "$scope" = core ] && label=核心 || label=非核心
     if [ "$v" = "off" ]; then
+        sd_state_set "${scope}_temp" off || { echo "写入 state.conf 失败" >&2; return 1; }
         sd_spoof_clear_scope "$scope"
-        sd_state_set "${scope}_temp" off
+        [ "$scope" = core ] && other=noncore || other=core
+        ov=$(sd_state_get "${other}_temp" off)
+        case "$ov" in
+            ''|off|*[!0-9]*) ;;
+            *) sd_spoof_apply "$other" "$ov" >/dev/null 2>&1 ;;
+        esac
+        bv=$(sd_state_get batt_spoof off)
+        case "$bv" in
+            ''|off|*[!0-9]*) ;;
+            *) sd_spoof_apply batt "$bv" >/dev/null 2>&1 ;;
+        esac
         rm -f "$SD_SPOOF_FLAG" 2>/dev/null
         sd_info cmd "$label 伪装 → off"
         echo "$label 伪装 -> 关闭"
@@ -317,7 +328,7 @@ sd_set_scope() {
     fi
     sd_valid_temp "$v" || { echo "温度需为 20~100 的整数，收到: $v"; return 1; }
     if sd_spoof_apply "$scope" "$v"; then
-        sd_state_set "${scope}_temp" "$v"
+        sd_state_set "${scope}_temp" "$v" || { echo "写入 state.conf 失败" >&2; return 1; }
         rm -f "$SD_SPOOF_FLAG" 2>/dev/null
         if [ "${_sd_spoof_fallback:-0}" = 1 ]; then
             echo "$label 伪装 -> ${v}℃（分类未命中，按节点兜底 ${_sd_spoof_total} 个）"
@@ -358,7 +369,7 @@ sd_set_pscale() {
     if [ "$v" -lt 50 ] || [ "$v" -gt 200 ]; then
         echo "校准值需为 50~200 的整数"; return 1
     fi
-    sd_state_set power_scale "$v"
+    sd_state_set power_scale "$v" || { echo "写入 state.conf 失败" >&2; return 1; }
     sd_info cmd "电流校准 → $v%"
     echo "电流校准 -> $v%（100 为原始读数）"
 }
@@ -368,7 +379,7 @@ sd_set_batt() {
     local v="$1" real
     case "$v" in
         off|0)
-            sd_state_set batt_spoof off
+            sd_state_set batt_spoof off || { echo "写入 state.conf 失败" >&2; return 1; }
             sd_spoof_batt_off
             sd_info cmd "电池 NTC 伪装 → 关闭"
             echo "电池 NTC 伪装 -> 关闭（电池温度恢复真实）"
@@ -383,7 +394,7 @@ sd_set_batt() {
     fi
     real=--
     sd_batt_real_v && real=$_sd_rv
-    sd_state_set batt_spoof "$v"
+    sd_state_set batt_spoof "$v" || { echo "写入 state.conf 失败" >&2; return 1; }
     if sd_spoof_apply batt "$v" >/dev/null 2>&1; then
         sd_info cmd "电池 NTC 伪装 → ${v}℃（真实 ${real}℃）"
         echo "电池 NTC 伪装 -> ${v}℃（真实 ${real}℃；不按温度撤销）"
@@ -401,7 +412,7 @@ sd_set_cutoff() {
     local v="$1"
     case "$v" in
         off|0)
-            sd_state_set hot_cutoff off
+            sd_state_set hot_cutoff off || { echo "写入 state.conf 失败" >&2; return 1; }
             sd_info cmd "高温保护 → 关闭"
             echo "高温保护 -> 关闭（保持纯极速，不按温度撤回）"
             return 0 ;;
@@ -411,7 +422,7 @@ sd_set_cutoff() {
         echo "高温保护阈值需为 42~55℃ 的整数或 off"
         return 1
     fi
-    sd_state_set hot_cutoff "$v"
+    sd_state_set hot_cutoff "$v" || { echo "写入 state.conf 失败" >&2; return 1; }
     sd_info cmd "高温保护 → ${v}℃"
     echo "高温保护 -> ${v}℃（真实 ≥${v}℃ 撤回伪装，降至 $((v - 3))℃ 恢复）"
 }
@@ -499,10 +510,10 @@ case "$1" in
              v="${1:-}"
              case "$v" in ''|*[!0-9]*) echo "伪装温度需为 20~33 的整数"; exit 1 ;; esac
              { [ "$v" -ge 20 ] && [ "$v" -le 33 ]; } || { echo "伪装温度需为 20~33 的整数"; exit 1; }
-             sd_state_set shell_temp "$v"
+             sd_state_set shell_temp "$v" || { echo "写入 state.conf 失败" >&2; exit 1; }
              # 手改标记：升级迁移只改「从没被用户动过」的值，
              # 否则把人家专门调好的 25 静默改成 30，升级即变慢。
-             sd_state_set shell_temp_manual 1
+             sd_state_set shell_temp_manual 1 || { echo "写入 state.conf 失败" >&2; exit 1; }
              echo "伪装温度 -> ${v}℃" ;;
     restart) sd_daemon_stop
              if sd_ensure_daemon; then
@@ -516,7 +527,7 @@ case "$1" in
     hzguard) shift
              case "${1:-}" in
                  on|hard|1)  v=$(sd_hz_want) || { echo "先选一个刷新率档位"; exit 1; }
-                             sd_state_set hz_hard 1
+                             sd_state_set hz_hard 1 || { echo "写入 state.conf 失败" >&2; exit 1; }
                              sd_hz_write "$v"; sd_hz_mcfr_on
                              sd_hz_readpair
                              cur=${_hz_peak%%.*}
@@ -526,29 +537,31 @@ case "$1" in
                                  exit 1
                              fi
                              echo "强制锁定已开启（${v}Hz）" ;;
-                 off|soft|0) sd_state_set hz_hard 0
+                 off|soft|0) sd_state_set hz_hard 0 || { echo "写入 state.conf 失败" >&2; exit 1; }
                              sd_hz_mcfr_relax
                              echo "强制锁定已关闭，交回系统策略" ;;
                  *)          echo "用法: hzguard on|off"; exit 1 ;;
              esac ;;
     ufcs)    shift
              case "${1:-on}" in
-                 on)  sd_state_set ufcs_auto 1; rm -f "$SD_UF_HOLD" "$SD_UF_COOL" "$SD_UF_SOFT" 2>/dev/null
+                 on)  sd_state_set ufcs_auto 1 || { echo "写入 state.conf 失败" >&2; exit 1; }
+                      rm -f "$SD_UF_HOLD" "$SD_UF_COOL" "$SD_UF_SOFT" 2>/dev/null
                       sd_info cmd "UFCS/PPS 自动提流 → 开"
                       echo "UFCS/PPS 自动提流：开" ;;
-                 off) sd_state_set ufcs_auto 0; sd_uf_release "手动停用"
+                 off) sd_state_set ufcs_auto 0 || { echo "写入 state.conf 失败" >&2; exit 1; }
+                      sd_uf_release "手动停用"
                       sd_info cmd "UFCS/PPS 自动提流 → 关"
                       echo "UFCS/PPS 自动提流：关" ;;
                  mv)  v="${2:-}"
                       case "$v" in ''|*[!0-9]*) echo "目标电压需为 4000~4600 的整数"; exit 1 ;; esac
                       { [ "$v" -ge 4000 ] && [ "$v" -le 4600 ]; } || { echo "目标电压需为 4000~4600 的整数"; exit 1; }
-                      sd_state_set ufcs_mv "$v"
+                      sd_state_set ufcs_mv "$v" || { echo "写入 state.conf 失败" >&2; exit 1; }
                       sd_info cmd "UFCS 目标电压 → ${v}mV"
                       echo "目标电压 -> ${v}mV" ;;
                  t)   v="${2:-}"
                       case "$v" in ''|*[!0-9]*) echo "熔断温度需为 36~60 的整数"; exit 1 ;; esac
                       { [ "$v" -ge 36 ] && [ "$v" -le 60 ]; } || { echo "熔断温度需为 36~60 的整数"; exit 1; }
-                      sd_state_set ufcs_t "$v"
+                      sd_state_set ufcs_t "$v" || { echo "写入 state.conf 失败" >&2; exit 1; }
                       sd_info cmd "UFCS 熔断温度 → ${v}℃"
                       echo "熔断温度 -> ${v}℃" ;;
                  *)   echo "用法：ufcs on|off|mv <4000-4600>|t <36-60>"; exit 1 ;;
@@ -567,12 +580,12 @@ case "$1" in
     unlock)  shift
              case "${1:-}" in
                  on|1)
-                     sd_state_set chg_unlock 1
+                     sd_state_set chg_unlock 1 || { echo "写入 state.conf 失败" >&2; exit 1; }
                      sd_unlock_tick
                      echo "阶梯解锁 -> 开启（写 0 解除 HAL 限流；不按温度撤销）"
                      echo "原值备份在 $SD_UNLOCK_ORIG；unlock off 还原" ;;
                  off|0)
-                     sd_state_set chg_unlock 0
+                     sd_state_set chg_unlock 0 || { echo "写入 state.conf 失败" >&2; exit 1; }
                      sd_unlock_restore
                      echo "阶梯解锁 -> 关闭（已还原原值）" ;;
                  *)  echo "用法: unlock on|off"; exit 1 ;;
@@ -580,7 +593,7 @@ case "$1" in
     tiers)   sd_tier_report ;;
     cells)    shift
               case "${1:-auto}" in
-                  auto|1|2) sd_state_set cells_mode "${1:-auto}"
+                  auto|1|2) sd_state_set cells_mode "${1:-auto}" || { echo "写入 state.conf 失败" >&2; exit 1; }
                             echo "电芯数: ${1:-auto}（auto=按 bcc_parms 自动判断）" ;;
                   *)        echo "用法: cells auto|1|2"; exit 1 ;;
               esac ;;
@@ -597,16 +610,16 @@ case "$1" in
              shift
              case "${1:-}" in
                  on|1)
-                     sd_state_set overrides_off 0
+                     sd_state_set overrides_off 0 || { echo "写入 state.conf 失败" >&2; exit 1; }
                      # 用户明确表达过意图，升级时按标记判断，不再靠 defrev 猜
-                     sd_state_set overrides_manual 1
+                     sd_state_set overrides_manual 1 || { echo "写入 state.conf 失败" >&2; exit 1; }
                      rm -f "$SD_BUILT" 2>/dev/null
                      sd_build_overrides
                      sd_mount_overrides
                      echo "配置改写 -> 开启（温度伪装不受影响）" ;;
                  off|0)
-                     sd_state_set overrides_off 1
-                     sd_state_set overrides_manual 1
+                     sd_state_set overrides_off 1 || { echo "写入 state.conf 失败" >&2; exit 1; }
+                     sd_state_set overrides_manual 1 || { echo "写入 state.conf 失败" >&2; exit 1; }
                      sd_umount_overrides
                      # 镜像与清单一起清掉：留着会让 NoMount 下次开机继续挂旧产物。
                      rm -rf "$SD_OVERRIDES" "$SD_NM_ROOT" 2>/dev/null
@@ -616,6 +629,14 @@ case "$1" in
              esac ;;
     reboot-safe)
         printf '0\n' >"$SD_DATA/boot.count"
+        rm -f "$SD_RUN/mw.hold" "$SD_RUN/mw.state" 2>/dev/null
+        if [ -f "$SD_DATA/phase.pfs" ]; then
+            _pfs_tmp="$SD_DATA/phase.pfs.t.$$"
+            if sed 's/step=safe-mode/step=reset/' "$SD_DATA/phase.pfs" >"$_pfs_tmp" 2>/dev/null && [ -s "$_pfs_tmp" ]; then
+                mv -f "$_pfs_tmp" "$SD_DATA/phase.pfs" 2>/dev/null
+            fi
+            rm -f "$_pfs_tmp" 2>/dev/null
+        fi
         sd_umount_overrides
         sd_build_overrides
         sd_mount_overrides

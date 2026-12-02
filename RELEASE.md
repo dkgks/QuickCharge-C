@@ -1,20 +1,23 @@
-# Quick Charge v3.1.25-c (Native C)
+# Quick Charge v3.1.26-c (Native C)
 
-基于实机抓包诊断同时修复两项影响 ColorOS 17 / SM8850 / KernelSU 用户体验的隐藏问题：（1）`/proc/shell-temp` 读写格式不对称导致亮屏 SuperVOOC 仅约 10W；（2）Android Toybox `tr -d '\000'` 误判健康 UTF-8 `module.prop` 触发 UTF-16 误转码，导致 KernelSU 不显示模块名称、版本号与作者，保持与 Shell 版 `v3.1.25` 1:1 对齐（`versionCode: 3012500`）。
+选择性同步上游 `XiaohaoQvQ/QuickCharge` `v3.2.12`–`v3.2.18`（`3b0bd3fb`..`441fcdba`）高价值修复并 1:1 移植至原生 ARM64 守护进程 `qcmon`，继续保留 RMX5200 `/proc/shell-temp` 闭环校验、`module.prop` UTF-16 防护及全部 Fork 特性（`versionCode: 3012600`）。
 
 ## 主要变更
 
-- **修复原生 `qcmon` `/proc/shell-temp` 写入格式不匹配与回读盲区（实机根因修复）**：
-  - **写后即验与自动回退（`plain -> idx -> name`）**：`shell_proc_write()` 在按 `shell.fmt` 写入后立即调用 `shell_proc_temp()` 回读 `/proc/shell-temp`；若遇到「读出为无换行单值 `39329`、却只认 `idx` 格式 `0 25000` 写入」的内核，回读仍偏离目标 `>2℃` 时自动尝试 `idx` / `name` / `plain`，确认生效后立即更新 `g_shell_fmt` 与 `run/shell.fmt` 并记录日志。
-  - **壳温校验闭环纳管 `/proc/shell-temp`**：`shell_verify()` 同步检验三路 `thermal_zone` 与 `/proc/shell-temp` 回读温度，避免 `emul_temp` 生效后守护走缓存快路径、`g_sh_last_ok=1` 导致 `/proc/shell-temp` 真实高温持续触发系统 `horae` 降流（`cool_down=3`）。
-- **修复 KernelSU 中模块名称 / 版本 / 作者消失（Toybox `tr -d '\000'` 误杀 `module.prop`）**：
-  - `sd_prop_has_nul()` 改用 `od -tx1` 检测真实 `0x00` 字节，彻底消除 Android Toybox `tr -d '\000'` 误删 `versionCode` 里的 `'0'` 后把 UTF-8 `module.prop` 转成 UTF-16 乱码的问题。
-  - 加固 `sd_prop_fix()`、`sd_sync_desc()` 与原生 `qcmon` `sync_desc()`：校验 `id=` / `name=` / `version=` 键完整性并显式恢复 `0644` 文件权限。
-- **开机清理陈旧格式缓存**：`post-fs-data.sh` 与 `service.sh` 启动清理阶段一并移除旧 `run/shell.fmt`，确保升级后重新探测生效。
-- **测试覆盖**：`tests/c-test.sh` 新增第 `[30]` 组原生测试（无换行 `/proc/shell-temp` 读回与漂移重抓），`tests/cool-unit.sh` 新增 `[6b]` 与 `[13]` 组测试，全部接入 GitHub Actions CI。
+- **原生 `qcmon` 温区清单撤销与热源隔离（P0）**：
+  - `spoof_apply` 维护 `run/spoof.<scope>.list` 挂载清单，`spoof_clear_scope` 按清单与作用域去重卸载，修复 `core` 兜底温区残留；区分单组关闭重挂与 `hot_cutoff` / 关闭 / 拔线整组撤回；`SC_NONCORE` 排除 `is_hot_load` 热源温区。
+- **原生 UFCS / PPS 稳定性与安全保护（P0/P1）**：
+  - `uf_release` 先读 `force_val` 再写 `force_active=0`；`uninstall.sh` 统一 GPLv3 开源头并在卸载时基于 `run/ufcs.lease` 安全释放残留 `force_active=1`（不归零 `/proc/shell-temp`）。
+  - 新增双路径 `uf_vusb_ok`（仅可读电压 `<4V` 时静默跳过，不阻断缺节点机型）、`uf_soft(20/120)` 分层退避与 `600s` 日志节流、`uf_cool(60/300)` 分层冷却，以及在安全/在位/电池温度校验之后的 2 拍 `unknown` 协议抖动容忍（兼容 `Unknown Unknown` 与多节点互斥提示）。
+- **锁兼容、读数修复与缓存恢复（P0/P1）**：
+  - `state_set` 升级为基于 `g_data/.state.lock/pid` 的 PID 存活 + TOCTOU 宽限锁，与 Shell 侧 `sd_state_set` 完全共用锁协议。
+  - 修复 `chg_input` 小电流涓流（`14000µA`）误判；`scr_apply` 补充 `step_charging_current` 识别与上界回读校验还原；`cool_node` 改用 `300s` `up_ticks()` 负缓存 TTL。
+- **原生 2 秒掉功率与输入降档事件监控（P2）**：
+  - `qcmon` 2 秒主循环切片内置支持双电芯 `volt_pack` 与 64 位整除防溢出的 `pwr_drop_watch()`，零子进程开销记录「掉功率」「功率恢复」与「输入降档」；同步 `check` 输入三元组与 Shell 侧全部并发/安全修复。
+- **测试覆盖**：`tests/c-test.sh` 新增第 `[31]` 组原生测试，连同 `cool-unit`、`ufcs-unit`、`state-unit`、`mount-unit`、`tiers-log-unit` 全部接入 GitHub Actions CI。
 
 ## 发布产物
 
-- `QuickCharge-v3.1.25-c.zip`：内置 ARM64 `bin/qcmon` 的完整可刷入模块包
+- `QuickCharge-v3.1.26-c.zip`：内置 ARM64 `bin/qcmon` 的完整可刷入模块包
 - `update.json`：模块在线更新元数据
 - `RELEASE.md`：本版本更新说明

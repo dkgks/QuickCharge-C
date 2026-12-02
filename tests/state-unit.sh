@@ -23,6 +23,15 @@ setup() {
     stop_daemon
     rm -rf "$BASE" "$MU"
     mkdir -p "$BASE/data/run" "$BASE/mod"
+    ln -sfn "$MOD/lib" "$BASE/mod/lib"
+    cat >"$BASE/mod/module.prop" <<'EOF'
+id=quickcharge
+name=Quick Charge
+version=3.1.25-c
+versionCode=3012500
+author=Xiaohao
+description=test
+EOF
     cat >"$BASE/mod/service.sh" <<'EOF'
 #!/system/bin/sh
 sleep 60
@@ -111,6 +120,47 @@ setup
 SD_BOOT_ID="boot-aaa" run_sh 'sd_boot_mark'
 chk "同 boot_id 时 boot_seen=1" "$(SD_BOOT_ID=boot-aaa run_sh 'sd_boot_seen && echo 1 || echo 0')" 1
 chk "跨开机 boot_id 变化时判 reboot" "$(SD_BOOT_ID=boot-bbb state)" reboot
+
+# 11) sd_state_load 重置 4 个标志位 + sd_state_dump 归一 log_level
+setup
+printf 'shell_temp_manual=1\nchg_unlock=1\noverrides_off=1\noverrides_manual=1\nlog_level=4\n' >"$BASE/data/state.conf"
+chk "sd_state_dump 归一 log_level=4 -> 2" "$(run_sh 'sd_state_dump')" "shell_temp_manual=1 chg_unlock=1 overrides_off=1 overrides_manual=1 log_level=2"
+chk "sd_state_load 重载清空已删键" "$(run_sh 'sd_state_load; : >"$SD_STATE"; sd_state_load; printf "%s:%s:%s:%s" "$(sd_state_get shell_temp_manual 0)" "$(sd_state_get chg_unlock 0)" "$(sd_state_get overrides_off 0)" "$(sd_state_get overrides_manual 0)"')" "0:0:0:0"
+
+# 12) sd_state_set PID 锁：清理死 PID 残留锁并正确解锁
+setup
+mkdir -p "$BASE/data/.state.lock"
+printf '999999\n' >"$BASE/data/.state.lock/pid"
+run_sh 'sd_state_set tick 20'
+chk "死 PID 锁被回收并成功写入" "$(run_sh 'sd_state_get tick 15')" "20"
+chk "写入后锁目录已释放" "$(test -e "$BASE/data/.state.lock" && echo kept || echo clean)" "clean"
+
+setup
+printf 'tick=15\n' >"$BASE/data/state.conf"
+mkdir -p "$BASE/data/.state.lock"
+printf '%s\n' "$$" >"$BASE/data/.state.lock/pid"
+out=$(run_sh 'sleep() { return 0; }; sd_state_set tick 25; rc=$?; printf "%s:%s" "$rc" "$(sd_state_get tick 15)"')
+chk "活 PID 持锁超时返回 1 且不改内存态" "$out" "1:15"
+chk "活 PID 持锁超时不覆盖磁盘 state.conf" "$(tr -d ' \r\n' <"$BASE/data/state.conf")" "tick=15"
+rm -rf "$BASE/data/.state.lock"
+
+# 13) action.sh reboot-safe 清 mw.hold/mw.state 且重置 phase.pfs step=reset
+setup
+mkdir -p "$BASE/data/run"
+: >"$BASE/data/run/mw.hold"
+: >"$BASE/data/run/mw.state"
+printf 'up=10 boot=abc step=safe-mode moddir=/m\n' >"$BASE/data/phase.pfs"
+SD_DATA=$BASE/data SD_MODDIR=$BASE/mod SD_NO_DAEMON=1 sh "$MOD/action.sh" reboot-safe >/dev/null 2>&1
+chk "reboot-safe 清理 mw.hold" "$(test -e "$BASE/data/run/mw.hold" && echo kept || echo gone)" "gone"
+chk "reboot-safe 清理 mw.state" "$(test -e "$BASE/data/run/mw.state" && echo kept || echo gone)" "gone"
+chk "reboot-safe 原子重置 phase.pfs step=reset" "$(grep -c 'step=reset' "$BASE/data/phase.pfs" 2>/dev/null || echo 0)" "1"
+
+# 14) action.sh core off 先落盘 state.conf 再清 scope 且不误停 noncore
+setup
+printf 'core_temp=45\nnoncore_temp=42\n' >"$BASE/data/state.conf"
+SD_DATA=$BASE/data SD_MODDIR=$BASE/mod SD_NO_DAEMON=1 SD_ZONE_GLOB="$BASE/nozones/*" sh "$MOD/action.sh" core off >/dev/null 2>&1
+chk "core off 后 core_temp=off 且保留 noncore_temp=42" \
+    "$(run_sh 'printf "%s:%s" "$(sd_state_get core_temp)" "$(sd_state_get noncore_temp)"')" "off:42"
 
 stop_daemon
 rm -rf "$BASE" "$MU"

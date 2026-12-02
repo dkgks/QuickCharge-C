@@ -102,8 +102,8 @@ setup; mms_on ufcs
 printf '0\n' >"$BASE/vot/UFCS_CURR/force_val"
 chk "soft 退避期内阻断、期满恢复、拔线清零" "$(run 'SD_UPTIME=1000 sd_uf_tick
         printf "1500\n" >"$SD_VOTABLE/UFCS_CURR/force_val"
-        SD_UPTIME=1050 sd_uf_tick; a1=$(cat "$SD_VOTABLE/UFCS_CURR/force_active")
-        SD_UPTIME=1120 sd_uf_tick; a2=$(cat "$SD_VOTABLE/UFCS_CURR/force_active")
+        SD_UPTIME=1010 sd_uf_tick; a1=$(cat "$SD_VOTABLE/UFCS_CURR/force_active")
+        SD_UPTIME=1025 sd_uf_tick; a2=$(cat "$SD_VOTABLE/UFCS_CURR/force_active")
         printf "%s:%s" "$a1" "$a2"')" "0:1"
 setup; mms_on ufcs
 printf '0\n' >"$BASE/vot/UFCS_CURR/force_val"
@@ -276,6 +276,78 @@ grep -q 'id="ufAuto"' "$SRC/webroot/index.html" && ok "面板有方案 A 开关"
 grep -q 'id="voteBtn"' "$SRC/webroot/index.html" && bad "残留旧 voteBtn" || ok "已清理旧 voteBtn"
 grep -q '"proto":"%s"' "$SRC/action.sh" && ok "json 输出协议" || bad "没输出协议"
 grep -q 'ufcs mv <4000-4600>' "$SRC/action.sh" && ok "命令行有 ufcs" || bad "命令行没有"
+
+echo "[11] P0/P1 加固：vusb<4V 静默跳过 / read-before-clear / 抖动容错不绕过温控 / 60s 收回冷却 / 600s 软退避日志节流 / uninstall"
+setup; mms_on ufcs
+printf '3500000\n' >"$BASE/chg/voltage_now"
+printf '0\n' >"$BASE/vot/UFCS_CURR/force_val"
+out=$(run 'sd_uf_tick
+    printf "%s:%s:%s" \
+        "$(cat "$SD_VOTABLE/UFCS_CURR/force_active")" \
+        "$(test -f "$SD_RUN/ufcs.soft" && echo soft || echo no)" \
+        "$(grep -c "UFCS 票值" "$SD_LOG" 2>/dev/null || echo 0)"')
+chk "vusb<4V 时 sd_uf_engage 静默跳过不写 soft 也不记日志" "$out" "0:no:0"
+
+setup; mms_on ufcs
+out=$(run '
+    sd_uf_tick
+    printf "2500\n" >"$SD_VOTABLE/UFCS_CURR/force_val"
+    _fa_before_read=0
+    sd_uf_read() {
+        _fa_before_read=$(tr -d " \r\n" <"$1/force_active")
+        _sd_uf_val=2500; _sd_uf_u=ma; return 0
+    }
+    sd_uf_release "test"
+    printf "%s:%s" "$_fa_before_read" "$(cat "$SD_VOTABLE/UFCS_CURR/force_val")"
+')
+chk "sd_uf_release 先读 force_val (active=1) 再清 active 并还原 1500" "$out" "1:1500"
+
+setup; mms_on ufcs
+out=$(run '
+    sd_uf_tick
+    printf "1\n" >"$SD_MMS/pps/data"   # both ufcs & pps on -> unknown
+    sd_uf_tick; k1=$(test -f "$SD_RUN/ufcs.lease" && echo L || echo G)
+    sd_uf_tick; k2=$(test -f "$SD_RUN/ufcs.lease" && echo L || echo G)
+    printf "430\n" >"$SD_PS/battery/temp"
+    sd_uf_tick; k3=$(test -f "$SD_RUN/ufcs.lease" && echo L || echo G)
+    printf "%s:%s:%s" "$k1" "$k2" "$k3"
+')
+chk "unknown 抖动容错 2 拍保留租约，超温 43℃ 仍立即交还" "$out" "L:L:G"
+
+setup; mms_on ufcs
+out=$(run '
+    SD_UPTIME=2000 sd_uf_tick
+    printf "0\n" >"$SD_VOTABLE/UFCS_CURR/force_active"; SD_UPTIME=2002 sd_uf_tick
+    printf "0\n" >"$SD_VOTABLE/UFCS_CURR/force_active"; SD_UPTIME=2004 sd_uf_tick
+    printf "0\n" >"$SD_VOTABLE/UFCS_CURR/force_active"; SD_UPTIME=2006 sd_uf_tick
+    SD_UPTIME=2040 sd_uf_tick; a1=$(cat "$SD_VOTABLE/UFCS_CURR/force_active")
+    SD_UPTIME=2070 sd_uf_tick; a2=$(cat "$SD_VOTABLE/UFCS_CURR/force_active")
+    printf "%s:%s" "$a1" "$a2"
+')
+chk "系统收回 force_active 走 60s 冷却（40s 阻断、64s 恢复）" "$out" "0:1"
+
+setup; mms_on ufcs
+printf '0\n' >"$BASE/vot/UFCS_CURR/force_val"
+out=$(run '
+    printf "log_level=2\n" >"$SD_STATE"
+    sd_state_load
+    SD_UPTIME=1000 sd_uf_tick
+    SD_UPTIME=1030 sd_uf_tick
+    SD_UPTIME=1650 sd_uf_tick
+    grep -c "UFCS 票值" "$SD_LOG" 2>/dev/null || echo 0
+')
+chk "soft 退避信息日志 600s 节流（1000/1030 只记 1 条，1650 记第 2 条）" "$out" "2"
+
+setup; mkdir -p "$BASE/data/run" "$BASE/proc"
+printf 'ufcs 1500 ma\n' >"$BASE/data/run/ufcs.lease"
+printf '1\n' >"$BASE/vot/UFCS_CURR/force_active"
+printf '2400\n' >"$BASE/vot/UFCS_CURR/force_val"
+printf '38000\n' >"$BASE/proc/shell-temp"
+SD_DATA=$BASE/data SD_VOTABLE=$BASE/vot SD_SPOOF_DIR=$BASE/none MODDIR=$BASE/nomod \
+    sh "$SRC/uninstall.sh" 2>/dev/null
+chk "uninstall 释放 UFCS active=0" "$(tr -d ' \r\n' <"$BASE/vot/UFCS_CURR/force_active")" "0"
+chk "uninstall 还原 UFCS 原票值 1500" "$(tr -d ' \r\n' <"$BASE/vot/UFCS_CURR/force_val")" "1500"
+chk "uninstall 不清零 shell-temp" "$(tr -d ' \r\n' <"$BASE/proc/shell-temp")" "38000"
 
 rm -rf "$BASE"
 echo

@@ -1,9 +1,5 @@
 #!/system/bin/sh
-# ---------------------------------------------------------------
-# Quick Charge (QC) — 源码完全公开，可自由查看、修改、分发。
-# 禁止商业用途，禁止用于任何违反法律法规的场景。
-# Fully open source. Commercial use and any unlawful use prohibited.
-# ---------------------------------------------------------------
+# Quick Charge (QC) — GPLv3 开源免费
 
 SD_DATA="${SD_DATA:-/data/adb/quickcharge}"
 case "$SD_DATA" in ""|/|/data|/data/adb|/data/adb/) SD_DATA=/data/adb/quickcharge ;; esac
@@ -149,6 +145,50 @@ if [ -f "$SD_RUN/scr.orig" ]; then
         [ -n "$p" ] && [ -e "$p" ] || continue
         printf '%s\n' "$o" 2>/dev/null >"$p"
     done <"$SD_RUN/scr.orig"
+fi
+
+# UFCS/PPS 提流：若带租约被卸载，先读当前票值再关 active，仅在高于原值时还原
+if [ -f "$SD_RUN/ufcs.lease" ]; then
+    _up="" _orig="" _uu=""
+    read -r _up _orig _uu <"$SD_RUN/ufcs.lease" 2>/dev/null
+    _vb="${SD_VOTABLE:-/proc/oplus-votable}"
+    case "$_up" in
+        pps) _vc="PPS_CURR PPS PPS_curr" ;;
+        *)   _vc="UFCS_CURR UFCS UFCS_curr" ;;
+    esac
+    _vd=""
+    for _vn in $_vc; do
+        if [ -d "$_vb/$_vn" ] && [ -e "$_vb/$_vn/force_val" ]; then
+            _vd="$_vb/$_vn"
+            break
+        fi
+    done
+    if [ -n "$_vd" ] && [ -e "$_vd/force_val" ]; then
+        _raw=$(tr -d ' \t\r\n' <"$_vd/force_val" 2>/dev/null)
+        [ -e "$_vd/force_active" ] && printf '0\n' 2>/dev/null >"$_vd/force_active"
+        case "$_orig" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ "$_orig" -gt 0 ]; then
+                    case "$_raw" in ''|*[!0-9]*) _raw=0 ;; esac
+                    if [ "$_uu" = ua ] || [ "$_raw" -gt 20000 ]; then
+                        _ua=1
+                        _cur=$((_raw / 1000))
+                    else
+                        _ua=0
+                        _cur=$_raw
+                    fi
+                    if [ "$_cur" -gt "$_orig" ]; then
+                        if [ "$_ua" = 1 ]; then
+                            printf '%s\n' "$((_orig * 1000))" 2>/dev/null >"$_vd/force_val"
+                        else
+                            printf '%s\n' "$_orig" 2>/dev/null >"$_vd/force_val"
+                        fi
+                    fi
+                fi
+                ;;
+        esac
+    fi
 fi
 
 rm -rf "$SD_DATA" 2>/dev/null

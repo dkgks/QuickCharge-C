@@ -168,7 +168,10 @@ sd_daemon() {
             _sd_sp=""
             left=$((left - step))
             [ "${_sd_reload:-0}" = 1 ] && break
-            [ "$left" -gt 0 ] && { [ "${_sd_hot_cut:-0}" = 1 ] || sd_uf_tick; }
+            if [ "$left" -gt 0 ]; then
+                [ "${_sd_hot_cut:-0}" = 1 ] || sd_uf_tick
+                sd_pwr_drop_watch
+            fi
         done
     }
 
@@ -219,6 +222,7 @@ sd_daemon() {
 
         if sd_hot_cutoff_chk; then
             sd_cool_tick
+            sd_pwr_drop_watch
             sd_chg_snapshot "$_sd_chg"
             _sd_sp_cleared=1
             _sd_last_out=0
@@ -227,6 +231,7 @@ sd_daemon() {
             sd_scr_tick
             sd_cool_tick
             sd_unlock_tick
+            sd_pwr_drop_watch
             sd_chg_snapshot "$_sd_chg"
 
             sd_spoof_pending
@@ -375,10 +380,10 @@ elif [ "$(sd_state_get overrides_off 0)" != 1 ]; then
         [ "$_pfs_state" = wiped ] && sd_warn boot "覆盖层产物为 0（mode=$(sd_mount_mode)），走重建 + 补挂兜底" || \
             sd_info boot "post-fs-data 产物需兜底（$_pfs_state），走重建 + 补挂"
         sd_umount_overrides
-        _t0=$(date +%s)
+        _sd_now; _t0=$_sd_rv
         sd_build_overrides
         sd_mount_overrides
-        _t1=$(date +%s)
+        _sd_now; _t1=$_sd_rv
         [ $((_t1 - _t0)) -gt 20 ] && sd_warn boot "service 阶段重建耗时 $((_t1 - _t0))s，可能撞上开机超时"
     else
         qc_overrides_state_fill
