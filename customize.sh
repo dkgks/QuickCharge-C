@@ -229,14 +229,6 @@ fi
 _mod_final=$(printf '%s' "$MODDIR" | sed 's#/modules_update/#/modules/#')
 printf '%s\n' "$_mod_final" 2>/dev/null >"$SD_DATA/moddir"
 
-for m in /data/adb/modules/*; do
-    [ -f "$m/module.prop" ] || continue
-    [ "$(basename "$m")" = "$(basename "$MODDIR")" ] && continue
-    if grep -qE '墓碑|温控|采样率|快充|充电守护|满血' "$m/module.prop" 2>/dev/null; then
-        ui_print "! 检测到可能冲突的模块: $(sd_prop_get name "$m/module.prop")"
-    fi
-done
-
 sd_sync_desc
 
 if [ "$(sd_state_get overrides_off 0)" = 1 ]; then

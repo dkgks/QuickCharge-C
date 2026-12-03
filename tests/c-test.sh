@@ -1145,6 +1145,91 @@ sleep 4
 has "pwr_drop_watch 记录功率恢复" "I \[charge\] 功率恢复：" "$BASE/data/log.txt"
 daemon_stop
 
+echo "[32] v3.1.27 C 侧回归：emul_ok / cur.unit / ufcs.unit / 立即放 scr / 相对掉功率 / .real"
+# 32a. shell-temp 未压住时 sensor[7] emul_ok=0（不报假成功）
+setup
+rm -f "$(z thermal_zone1)/emul_temp"
+state static 25
+printf '38000\n' >"$(z thermal_zone1)/temp"
+screen_on
+run sensor >/dev/null
+if [ -f "$BASE/data/run/sensor" ]; then
+    set -- $(cat "$BASE/data/run/sensor")
+    chk "C: 壳温未压住时 sensor[7] emul_ok=0" "${7:-}" "0"
+else
+    bad "C: sensor 未生成"
+fi
+
+# 32b. Discharging 8000uA 不误放大 + cur.unit=ua 持久化
+setup
+state static 30
+printf 'Discharging\n' >"$ROOT/sys/class/power_supply/battery/status"
+printf '8000\n'        >"$ROOT/sys/class/power_supply/battery/current_now"
+out=$(run chg)
+echo "$out" | grep -q 'ibat=8mA' && ok "C: Discharging 8000uA 不误放大 (ibat=8mA)" || bad "C: Discharging 8000uA 误放大: $out"
+
+printf 'Charging\n'    >"$ROOT/sys/class/power_supply/battery/status"
+printf -- '-6000000\n' >"$ROOT/sys/class/power_supply/battery/current_now"
+run chg >/dev/null
+chk "C: 大电流锁定 cur.unit=ua" "$(tr -d ' \r\n' <"$BASE/data/cur.unit" 2>/dev/null)" "ua"
+printf '8000\n'        >"$ROOT/sys/class/power_supply/battery/current_now"
+out=$(run chg)
+echo "$out" | grep -q 'ibat=8mA' && ok "C: 锁定 cur.unit=ua 后 Charging 8000uA 仍保持 ibat=8mA" || bad "C: 锁定 cur.unit 后误放大: $out"
+
+# 32c. ufcs.unit 持久化 + uf_engage 立即清理 scr.orig
+setup
+state charge 30
+mkdir -p "$ROOT/proc/oplus-votable/UFCS_CURR" \
+         "$ROOT/sys/class/oplus_mms/ufcs" \
+         "$ROOT/sys/class/oplus_mms/pps" \
+         "$ROOT/sys/class/oplus_mms/vooc" \
+         "$ROOT/sys/class/oplus_mms/pd"
+for _mp in ufcs pps vooc pd; do
+    printf '0\n' >"$ROOT/sys/class/oplus_mms/$_mp/item_id"
+    printf '0\n' >"$ROOT/sys/class/oplus_mms/$_mp/data"
+done
+printf '1\n'       >"$ROOT/sys/class/oplus_mms/ufcs/data"
+printf '1500000\n' >"$ROOT/proc/oplus-votable/UFCS_CURR/force_val"
+printf '0\n'       >"$ROOT/proc/oplus-votable/UFCS_CURR/force_active"
+printf '8850000\n' >"$ROOT/sys/class/power_supply/usb/voltage_now"
+printf '7600000\n' >"$ROOT/sys/class/power_supply/battery/voltage_now"
+printf '%s/sys/class/power_supply/battery/constant_charge_current_max|2000000\n' "$ROOT" >"$BASE/data/run/scr.orig"
+screen_on
+daemon_start
+sleep 4
+chk "C: ufcs.unit 持久化为 ua" "$(tr -d ' \r\n' <"$BASE/data/ufcs.unit" 2>/dev/null)" "ua"
+[ ! -f "$BASE/data/run/scr.orig" ] && ok "C: uf_engage 立即清理 scr.orig" || bad "C: uf_engage 未立即清理 scr.orig"
+daemon_stop
+
+# 32d. pwr_drop_watch 相对折半（~25W->~10W ≥4W）与 vote/fcc/lease 详情
+setup
+state static 30
+sed -i 's/^log_level=.*/log_level=2/' "$BASE/data/state.conf"
+printf 'Charging\n'   >"$ROOT/sys/class/power_supply/battery/status"
+printf '9000000\n'    >"$ROOT/sys/class/power_supply/usb/voltage_now"
+printf '4200000\n'    >"$ROOT/sys/class/power_supply/battery/voltage_now"
+printf -- '-6000000\n' >"$ROOT/sys/class/power_supply/battery/current_now"
+screen_on
+daemon_start
+sleep 3
+printf '5100000\n'    >"$ROOT/sys/class/power_supply/usb/voltage_now"
+printf -- '-2400000\n' >"$ROOT/sys/class/power_supply/battery/current_now"
+sleep 4
+has "C: 相对折半掉功率 (~25W->~10W) 触发" "W \[charge\] 掉功率：" "$BASE/data/log.txt"
+has "C: 掉功率日志含 vote/fcc/lease 详情" "vote=.*fcc=.*lease=" "$BASE/data/log.txt"
+daemon_stop
+
+# 32e. spoof_one 落盘 <zone>.real 缓存真值并在退出后清理
+setup
+state static 30 42
+screen_on
+daemon_start
+sleep 4
+[ -f "$BASE/data/run/thermal_zone2.real" ] && ok "C: spoof_one 落盘 thermal_zone2.real" || bad "C: 未落盘 thermal_zone2.real"
+chk "C: thermal_zone2.real 缓存挂前真值 45" "$(tr -d ' \r\n' <"$BASE/data/run/thermal_zone2.real" 2>/dev/null)" "45"
+daemon_stop
+[ ! -e "$BASE/data/run/thermal_zone2.real" ] && ok "C: 停服清理 thermal_zone2.real" || bad "C: 未清理 thermal_zone2.real"
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

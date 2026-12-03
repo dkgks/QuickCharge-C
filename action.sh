@@ -375,12 +375,23 @@ sd_set_pscale() {
 }
 
 
+_sd_batt_rebuild_overrides() {
+    [ "$(sd_state_get overrides_off 0)" = 0 ] || return 0
+    sd_umount_overrides
+    rm -f "$SD_BUILT" 2>/dev/null
+    sd_build_overrides
+    sd_mount_overrides
+    sd_dbg cmd "batt_spoof 变化，已重建配置覆盖层"
+    return 0
+}
+
 sd_set_batt() {
     local v="$1" real
     case "$v" in
         off|0)
             sd_state_set batt_spoof off || { echo "写入 state.conf 失败" >&2; return 1; }
             sd_spoof_batt_off
+            _sd_batt_rebuild_overrides
             sd_info cmd "电池 NTC 伪装 → 关闭"
             echo "电池 NTC 伪装 -> 关闭（电池温度恢复真实）"
             return 0 ;;
@@ -400,6 +411,7 @@ sd_set_batt() {
         echo "电池 NTC 伪装 -> ${v}℃（真实 ${real}℃；不按温度撤销）"
         echo "  注意：系统读到的电池温度被钉在 ${v}℃，与真实 ${real}℃ 不一致；"
         echo "        按温区判档的策略会据此重新算电流，功率可能跟着抖。"
+        _sd_batt_rebuild_overrides
     else
         echo "电池伪装写入失败：本机电池温区没有可挂载的 temp 节点"
         sd_state_set batt_spoof off
@@ -657,7 +669,7 @@ case "$1" in
         sd_hz_restore
         sd_umount_overrides purge
         printf '0\n' 2>/dev/null >"$SD_DATA/boot.count"
-        rm -f "$SD_STATE"
+        rm -f "$SD_STATE" "$SD_DATA/ufcs.unit" "$SD_DATA/cur.unit" 2>/dev/null
         sd_info cmd "已恢复初始状态"
         echo "已恢复初始状态，建议重启" ;;
     "")

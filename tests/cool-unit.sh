@@ -586,6 +586,77 @@ out=$(run_qc 'SD_OPLUS_USB="'"$ROOT/oplus/usb"'"; sd_check | grep -E "输入" | 
 echo "$out" | grep -q '9.00V' && echo "$out" | grep -q '上限 2.00A' \
     && ok "sd_check 优先读 oplus_usb/current_max 并归一 mA" || bad "sd_check 输入三件套错: $out"
 
+echo "[17] v3.1.27 回归：emul_ok / real_temp / cur.unit 防误放大 / scr_read_ma / 相对掉功率 / customize 无弹窗"
+setup
+out=$(run_qc '
+    sd_shell_apply() { _sd_sh_ok=0; return 0; }
+    sd_shell_emul 25
+    a=$_sd_emul_ok
+    sd_shell_apply() { _sd_sh_ok=1; return 0; }
+    sd_shell_emul 25
+    b=$_sd_emul_ok
+    printf "%s:%s" "$a" "$b"
+')
+chk "sd_shell_emul 仅在 _sd_sh_ok=1 时置 _sd_emul_ok=1" "$out" "0:1"
+
+setup
+mkz thermal_zone3 xo-therm 37000
+out=$(run_qc '
+    mkdir -p "$SD_RUN"
+    printf "25000\n" >"$SD_RUN/thermal_zone3.temp"
+    printf "37\n" >"$SD_RUN/thermal_zone3.real"
+    printf "25000\n" >"'"$ROOT"'/zones/thermal_zone3/temp"
+    sd_zone_real_v "'"$ROOT"'/zones/thermal_zone3"
+    r=$_sd_rv
+    sd_spoof_unlink "'"$ROOT"'/zones/thermal_zone3"
+    [ ! -e "$SD_RUN/thermal_zone3.real" ] && u=gone || u=kept
+    printf "%s:%s" "$r" "$u"
+')
+chk "sd_zone_real_v 命中挂前真实温度 37 且 sd_spoof_unlink 清理 .real" "$out" "37:gone"
+
+setup
+printf 'Discharging\n' >"$ROOT/ps/battery/status"
+printf '8000\n' >"$ROOT/ps/battery/current_now"
+chk "Discharging 8000uA 不误放大为 8000mA" \
+    "$(run_qc 'sd_chg_current_v && printf "%s" "$_sd_rv"')" "8000"
+
+printf 'Charging\n' >"$ROOT/ps/battery/status"
+printf -- '-6000000\n' >"$ROOT/ps/battery/current_now"
+run_qc 'sd_chg_current_v >/dev/null'
+chk "大电流样本锁定 cur.unit=ua" "$(tr -d ' \r\n' <"$BASE/data/cur.unit" 2>/dev/null)" "ua"
+
+printf '8000\n' >"$ROOT/ps/battery/current_now"
+chk "锁定 cur.unit=ua 后 Charging 8000uA 仍保持 8000" \
+    "$(run_qc 'sd_chg_current_v && printf "%s" "$_sd_rv"')" "8000"
+
+printf '50000\n' >"$ROOT/ps/battery/constant_charge_current_max"
+printf '3000\n' >"$ROOT/oplus/battery/bcc_current"
+chk "sd_scr_read_ma uA 节点 50000->50mA 且 bcc_current 白名单 3000->3000mA" \
+    "$(run_qc '
+        sd_scr_read_ma "'"$ROOT"'/ps/battery/constant_charge_current_max"; x=$_sd_rv
+        sd_scr_read_ma "'"$ROOT"'/oplus/battery/bcc_current"; y=$_sd_rv
+        printf "%s:%s" "$x" "$y"
+    ')" "50:3000"
+
+setup
+mkdir -p "$ROOT/oplus/usb"
+printf '9000000\n' >"$ROOT/oplus/usb/voltage_now"
+printf '4000000\n' >"$ROOT/ps/battery/voltage_now"
+printf -- '-20000000\n' >"$ROOT/ps/battery/current_now"
+out=$(run_qc '
+    SD_OPLUS_USB="'"$ROOT/oplus/usb"'"
+    sd_pwr_drop_watch
+    printf "5000000\n" >"$SD_OPLUS_USB/voltage_now"
+    printf -- "-2500000\n" >"$SD_PS/battery/current_now"
+    sd_pwr_drop_watch
+    cat "$SD_LOG" 2>/dev/null
+')
+echo "$out" | grep -q '掉功率 80W→10W' && ok "相对折半掉功率 80W→10W（≥4W）触发" || bad "相对掉功率未触发: $out"
+echo "$out" | grep -q 'vote=.*fcc=.*lease=' && ok "掉功率/降档日志含 vote/fcc/lease 详情" || bad "掉功率日志缺详情: $out"
+
+grep -q '疑似冲突' "$MOD/customize.sh" && bad "customize.sh 仍含冲突模块扫描告警" || ok "customize.sh 已移除冲突模块误报扫描"
+grep -qE 'SD_QQ_URL|am start' "$MOD/customize.sh" && bad "customize.sh 误合入 QQ 群弹窗" || ok "customize.sh 无 QQ 群跳浏览器弹窗"
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

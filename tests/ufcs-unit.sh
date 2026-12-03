@@ -349,6 +349,26 @@ chk "uninstall 释放 UFCS active=0" "$(tr -d ' \r\n' <"$BASE/vot/UFCS_CURR/forc
 chk "uninstall 还原 UFCS 原票值 1500" "$(tr -d ' \r\n' <"$BASE/vot/UFCS_CURR/force_val")" "1500"
 chk "uninstall 不清零 shell-temp" "$(tr -d ' \r\n' <"$BASE/proc/shell-temp")" "38000"
 
+echo "[12] v3.1.27 回归：ufcs.unit (>12000 锁 ua) 与接管立即释放 scr.orig"
+setup; mms_on ufcs
+printf '15000\n' >"$BASE/vot/UFCS_CURR/force_val"
+out=$(run '
+    sd_uf_read "$SD_VOTABLE/UFCS_CURR"
+    printf "%s:%s:%s" "$_sd_uf_val" "$_sd_uf_u" "$(tr -d " \r\n" <"$SD_DATA/ufcs.unit" 2>/dev/null)"
+')
+chk "sd_uf_read 15000 (>12000) 判为 15mA(ua) 并持久化 ufcs.unit" "$out" "15:ua:ua"
+
+printf '10000\n' >"$BASE/vot/UFCS_CURR/force_val"
+out2=$(run 'sd_uf_read "$SD_VOTABLE/UFCS_CURR"; printf "%s:%s" "$_sd_uf_val" "$_sd_uf_u"')
+chk "持久化 ufcs.unit=ua 后新进程读 10000 仍判为 10mA(ua)" "$out2" "10:ua"
+
+setup; mms_on ufcs
+mkdir -p "$BASE/ps/battery"
+printf '1000000\n' >"$BASE/ps/battery/constant_charge_current_max"
+printf '%s|1000000\n' "$BASE/ps/battery/constant_charge_current_max" >"$BASE/data/run/scr.orig"
+out=$(run 'sd_uf_tick; test -f "$SD_RUN/scr.orig" && echo kept || echo released')
+chk "sd_uf_tick 接管时立即释放亮屏 FCC (清理 scr.orig)" "$out" "released"
+
 rm -rf "$BASE"
 echo
 echo "结果：通过 $PASS，失败 $FAIL"

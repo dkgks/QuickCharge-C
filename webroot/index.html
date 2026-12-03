@@ -593,7 +593,10 @@
     }
   }
   function rewritten(d) {
+    if (d.mode === "off") return false;
     if (d.target === null || d.target === undefined || d.target <= 0) return false;
+    // 回读通过就是已改写；仅比 target !== real 在电池温区正好等于目标时会误判。
+    if (d.emul_ok === 1) return true;
     if (d.real === null || d.real === undefined) return true;
     return d.target !== d.real;
   }

@@ -1,23 +1,25 @@
-# Quick Charge v3.1.26-c (Native C)
+# Quick Charge v3.1.27-c (Native C)
 
-选择性同步上游 `XiaohaoQvQ/QuickCharge` `v3.2.12`–`v3.2.18`（`3b0bd3fb`..`441fcdba`）高价值修复并 1:1 移植至原生 ARM64 守护进程 `qcmon`，继续保留 RMX5200 `/proc/shell-temp` 闭环校验、`module.prop` UTF-16 防护及全部 Fork 特性（`versionCode: 3012600`）。
+选择性合入上游 `XiaohaoQvQ/QuickCharge` `v3.2.19`–`v3.2.21`（`88cd0e70`..`b67286bc`）中的 8 项高价值稳定性与精确度修复并 1:1 移植至原生 ARM64 守护进程 `qcmon`，同时移除 `customize.sh` 刷入期冲突模块关键词误报扫描（零跳转弹窗），继续保留全部 Fork 特性与 `/proc/shell-temp` 闭环校验（`versionCode: 3012700`）。
 
 ## 主要变更
 
-- **原生 `qcmon` 温区清单撤销与热源隔离（P0）**：
-  - `spoof_apply` 维护 `run/spoof.<scope>.list` 挂载清单，`spoof_clear_scope` 按清单与作用域去重卸载，修复 `core` 兜底温区残留；区分单组关闭重挂与 `hot_cutoff` / 关闭 / 拔线整组撤回；`SC_NONCORE` 排除 `is_hot_load` 热源温区。
-- **原生 UFCS / PPS 稳定性与安全保护（P0/P1）**：
-  - `uf_release` 先读 `force_val` 再写 `force_active=0`；`uninstall.sh` 统一 GPLv3 开源头并在卸载时基于 `run/ufcs.lease` 安全释放残留 `force_active=1`（不归零 `/proc/shell-temp`）。
-  - 新增双路径 `uf_vusb_ok`（仅可读电压 `<4V` 时静默跳过，不阻断缺节点机型）、`uf_soft(20/120)` 分层退避与 `600s` 日志节流、`uf_cool(60/300)` 分层冷却，以及在安全/在位/电池温度校验之后的 2 拍 `unknown` 协议抖动容忍（兼容 `Unknown Unknown` 与多节点互斥提示）。
-- **锁兼容、读数修复与缓存恢复（P0/P1）**：
-  - `state_set` 升级为基于 `g_data/.state.lock/pid` 的 PID 存活 + TOCTOU 宽限锁，与 Shell 侧 `sd_state_set` 完全共用锁协议。
-  - 修复 `chg_input` 小电流涓流（`14000µA`）误判；`scr_apply` 补充 `step_charging_current` 识别与上界回读校验还原；`cool_node` 改用 `300s` `up_ticks()` 负缓存 TTL。
-- **原生 2 秒掉功率与输入降档事件监控（P2）**：
-  - `qcmon` 2 秒主循环切片内置支持双电芯 `volt_pack` 与 64 位整除防溢出的 `pwr_drop_watch()`，零子进程开销记录「掉功率」「功率恢复」与「输入降档」；同步 `check` 输入三元组与 Shell 侧全部并发/安全修复。
-- **测试覆盖**：`tests/c-test.sh` 新增第 `[31]` 组原生测试，连同 `cool-unit`、`ufcs-unit`、`state-unit`、`mount-unit`、`tiers-log-unit` 全部接入 GitHub Actions CI。
+- **原生 `qcmon` 壳温状态与挂前真值缓存**：
+  - `shell_emul` 改为仅当 `shell_apply(celsius) == 0 && g_sh_ok == 1` 时置 `g_emul_ok = 1`；同步更新 WebUI `rewritten()`，确保 `emul_ok` 准确反映壳温传感器实际回读压制状态。
+  - `spoof_one` 卸载/挂载前缓存挂前真实温度到 `run/<zone>.real`（`spoof_unlink_zone` 同步清理），`sentinel_temp` 统一优先读取 `.real` 真值（电池同时走电量计优先），使 `shell_target`、遥测与 `hot_cutoff` 均不受已挂载假温度干扰。
+- **原生电流单位锁定与精确判别**：
+  - `chg_current` 升级为 `cur_norm_batt`：`>50000` 样本自动持久化 `data/cur.unit=ua`（保留 1S 80–100W+ 快充裕量），`≤50000` 且未锁定时需 `Charging/Full` + `bcc_current` 同量级或 `capacity < 85%` 旁证才按 mA 放大，彻底消除待机/满电 `8000µA` 误报 `8A`。
+  - `scr_read_ma` 引入 `scr_is_ma_node` 白名单，区分标准 `/power_supply/`（µA）与 `bcc_*`/`chg_current_max`（mA），避免 `50000` µA 被当成 `50000mA`。
+- **原生 UFCS / PPS 单位锁定与立即让位**：
+  - `uf_read_pinned` 阈值收紧至 `>12000` 并持久化 `data/ufcs.unit=ua`（`action.sh reset` 同步清理 `ufcs.unit` 与 `cur.unit`）。
+  - `uf_engage` 接管成功时立即调用 `scr_release()` 释放亮屏 FCC 节点占用。
+- **相对折半掉功率诊断与覆盖层重构**：
+  - `pwr_drop_watch` 改为 `prev >= 12 && pb <= prev / 2` 相对折半触发，并在「掉功率」与「输入降档」日志中附带 `vote=<fv>/<fa> fcc=<val> lease=<on|->`。
+  - 同步 `action.sh batt` 开关重建覆盖层、`action.sh check` 电流原始读数诊断及 `customize.sh` 无误报精简。
+- **测试覆盖**：`tests/c-test.sh` 新增第 `[32]` 组 C 原生回归测试，连同 Shell 单元测试全部接入 GitHub Actions CI。
 
 ## 发布产物
 
-- `QuickCharge-v3.1.26-c.zip`：内置 ARM64 `bin/qcmon` 的完整可刷入模块包
+- `QuickCharge-v3.1.27-c.zip`：内置 ARM64 `bin/qcmon` 的完整可刷入模块包
 - `update.json`：模块在线更新元数据
 - `RELEASE.md`：本版本更新说明

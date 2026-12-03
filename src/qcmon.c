@@ -111,6 +111,7 @@ static char g_shellproc[MAXPATH];
 static char g_scr_orig[320], g_scr_way[320], g_scr_fail[320], g_scr_bad[320], g_fcc_norm[320], g_fcc_node[320];
 static char g_unlock_orig[320];
 static char g_uf_lease[320], g_uf_hold[320], g_uf_cool[320], g_uf_soft[320], g_uf_state[320];
+static char g_uf_unit[320], g_cur_unit[320];
 static char g_spoof_flag[320];
 static char g_sensor[320];
 static char g_hb[320];
@@ -789,17 +790,52 @@ static int batt_spoof_on(void)
     return g_batt_sp_on || (g_c.batt_spoof >= 20 && g_c.batt_spoof <= 45);
 }
 
-/* 哨兵温度：电池伪装开着时必须读电量计，否则读到的就是自己写进去的假值 */
+static char g_spoof_dir[MAXPATH] = "/dev/qc";
+
+static int zone_is_spoofed(const char *base)
+{
+    if (!base || !base[0]) return 0;
+    char p[MAXPATH + 64];
+    const char *env = getenv("SD_SPOOF_DIR");
+    if (env && *env) {
+        snprintf(p, sizeof p, "%s/%s.temp", env, base);
+        if (access(p, F_OK) == 0) return 1;
+    }
+    snprintf(p, sizeof p, "%s/%s.temp", g_spoof_dir, base);
+    if (access(p, F_OK) == 0) return 1;
+    snprintf(p, sizeof p, "%s/%s.temp", g_run, base);
+    return access(p, F_OK) == 0;
+}
+
+static int zone_real_saved(const char *base, int *out)
+{
+    if (!base || !base[0] || !zone_is_spoofed(base)) return -1;
+    char rf[MAXPATH + 64];
+    snprintf(rf, sizeof rf, "%s/%s.real", g_run, base);
+    int v = 0;
+    if (read_int(rf, &v) == 0 && v >= -40 && v <= 150) {
+        *out = v;
+        return 0;
+    }
+    return -1;
+}
+
+/* 哨兵温度：电池伪装开着时必须读电量计；其他温区被 bind 挂载后优先读挂前缓存的真实温度 */
 static int sentinel_temp(int zi, int *out)
 {
     if (zi < 0) return -1;
+    const char *base = strrchr(g_z[zi].path, '/');
+    base = base ? base + 1 : g_z[zi].path;
     if (g_z[zi].cls == C_BATTERY) {
-        if (batt_spoof_on()) {
+        if (batt_spoof_on() || zone_is_spoofed(base)) {
             int v = batt_temp_ps();
             if (v > -100) { *out = v; return 0; }
+            if (zone_real_saved(base, &v) == 0) { *out = v; return 0; }
         }
         return batt_best(zi, out);
     }
+    int rv = 0;
+    if (zone_real_saved(base, &rv) == 0) { *out = rv; return 0; }
     int v = zone_temp(&g_z[zi]);
     if (v < -100) return -1;
     *out = v;
@@ -807,8 +843,6 @@ static int sentinel_temp(int zi, int *out)
 }
 
 /* ------------------------------------------------------------------ 伪装 */
-
-static char g_spoof_dir[MAXPATH] = "/dev/qc";
 
 /* 确保伪装落点可用；返回实际目录 */
 static const char *spoof_dir(void)
@@ -830,12 +864,22 @@ static int spoof_one(zone_t *z, int celsius)
     int unit = zone_unit(z->path);
     int ms = unit == 1 ? celsius * 10 : (unit == 2 ? celsius : celsius * 1000);
 
+    const char *base = strrchr(z->path, '/');
+    base = base ? base + 1 : z->path;
+    if (!zone_is_spoofed(base)) {
+        int rv = zone_temp(z);
+        if (rv >= -40 && rv <= 150) {
+            char rf[MAXPATH + 64], rbody[24];
+            snprintf(rf, sizeof rf, "%s/%s.real", g_run, base);
+            snprintf(rbody, sizeof rbody, "%d\n", rv);
+            write_str(rf, rbody);
+        }
+    }
+
     char target[MAXPATH + 8];
     snprintf(target, sizeof target, "%s/temp", z->path);
     umount2(target, MNT_DETACH);
 
-    const char *base = strrchr(z->path, '/');
-    base = base ? base + 1 : z->path;
     const char *sd = spoof_dir();
 
     char tf[MAXPATH + 64], body[24];
@@ -1535,7 +1579,7 @@ static int shell_apply(int celsius)
 
 static void shell_emul(int celsius)
 {
-    g_emul_ok = (shell_apply(celsius) == 0) ? 1 : 0;
+    g_emul_ok = (shell_apply(celsius) == 0 && g_sh_ok == 1) ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------ 电流墙 */
@@ -1752,12 +1796,24 @@ static int scr_fcc_node(char *out, size_t n)
     return -1;
 }
 
+static int scr_is_ma_node(const char *p)
+{
+    return strstr(p, "bcc_current") || strstr(p, "bcc_max") ||
+           strstr(p, "normal_current_now") || strstr(p, "step_charging_current") ||
+           strstr(p, "chg_current_max") || strstr(p, "input_current_limit") ||
+           strstr(p, "/charger/current_max") || strstr(p, "/oplus_chg/");
+}
+
 static int scr_read_ma(const char *path, int *ma)
 {
     int v;
     if (read_int(path, &v) < 0) return -1;
     if (v < 0) return -1;
-    *ma = v > 100000 ? v / 1000 : v;
+    if (v > 50000 || (!scr_is_ma_node(path) && strstr(path, "/power_supply/"))) {
+        *ma = v / 1000;
+    } else {
+        *ma = v;
+    }
     return 0;
 }
 
@@ -2412,13 +2468,43 @@ static int cells_resolve(long vbat_uv)
 
 /* 电池电流，统一 µA：bcc 优先，再回退 current_now / bms / current_avg。
  * bcc 绝对值小于 50mA 视为噪声（有的机型第 9 段不是总电流），继续往下找更大的值。 */
-/* 有的机型 current_now 报 mA、有的报 µA，判据与 shell 侧 sd_uv_norm 一致：
- * 0 < |v| < 20000 一定是 mA。不归一的话 4000mA 会被当成 4000µA=4mA，
- * 功率算成 0.03W、判重也全错 —— 报 mA 的机型上电流读数等于没有。 */
-static long ua_norm(long v)
+/* 单位判别与 cur.unit 持久化：
+ * >50000 必为 µA 并锁 cur.unit=ua；≤50000 且未锁 ua 时需充电旁证（bcc_current 同量级或 cap<85%）才按 mA 放大。 */
+static int cur_ua_locked(void)
+{
+    char b[16] = "";
+    return g_cur_unit[0] && read_line(g_cur_unit, b, sizeof b) == 0 && !strncmp(b, "ua", 2);
+}
+
+static void cur_ua_lock(void)
+{
+    if (!cur_ua_locked() && g_cur_unit[0]) write_str(g_cur_unit, "ua\n");
+}
+
+static int cur_small_charging_ma(long abs_v)
+{
+    if (abs_v <= 0 || abs_v > 50000) return 0;
+    char st[32] = "";
+    batt_status(st, sizeof st);
+    if (strcmp(st, "Charging") != 0 && strcmp(st, "Full") != 0) return 0;
+    long bcc = bcc_current();
+    if (bcc < 0) bcc = -bcc;
+    if (bcc >= 50) return (abs_v * 3 >= bcc && abs_v <= bcc * 3) ? 1 : 0;
+    long cap = -1;
+    if (ps_num("capacity", &cap) == 0 && cap >= 0 && cap < 85) return 1;
+    return 0;
+}
+
+static long cur_norm_batt(long v)
 {
     long a = v < 0 ? -v : v;
-    if (a > 0 && a < 20000) {
+    if (a == 0) return 0;
+    if (a > 50000) {
+        cur_ua_lock();
+        return v;
+    }
+    if (cur_ua_locked()) return v;
+    if (cur_small_charging_ma(a)) {
         long t = a * 1000;
         if (t >= 100000 && t <= 30000000) return v < 0 ? -t : t;
     }
@@ -2436,20 +2522,20 @@ static long chg_current(void)
     }
     long c;
     if (ps_num("current_now", &c) == 0 && c != 0) {
-        c = ua_norm(c);
+        c = cur_norm_batt(c);
         long a = c < 0 ? -c : c;
         if (a > babs) { best = c; babs = a; }
     }
     char p[MAXPATH + 32];
     snprintf(p, sizeof p, "%s/bms/current_now", g_ps);
     if (path_num(p, &c) == 0 && c != 0) {
-        c = ua_norm(c);
+        c = cur_norm_batt(c);
         long a = c < 0 ? -c : c;
         if (a > babs) { best = c; babs = a; }
     }
     snprintf(p, sizeof p, "%s/battery/current_avg", g_ps);
     if (path_num(p, &c) == 0 && c != 0) {
-        c = ua_norm(c);
+        c = cur_norm_batt(c);
         long a = c < 0 ? -c : c;
         if (a > babs) { best = c; babs = a; }
     }
@@ -2718,16 +2804,24 @@ static int uf_locate(const char *proto, char *out, size_t n)
     return -1;
 }
 
+static int uf_unit_locked(void)
+{
+    char b[16] = "";
+    return g_uf_unit[0] && read_line(g_uf_unit, b, sizeof b) == 0 && !strncmp(b, "ua", 2);
+}
+
 static int uf_read_pinned(const char *dir, int *ma, int *is_ua, int pinned)
 {
     char fv[MAXPATH + 320];
     snprintf(fv, sizeof fv, "%s/force_val", dir);
     int v = -1;
     if (read_int(fv, &v) < 0 || v < 0) return -1;
-    if (v > 20000) {
+    if (v > 12000) {
         *is_ua = 1;
         *ma = v / 1000;
-    } else if (pinned && *is_ua) {
+        if (!uf_unit_locked() && g_uf_unit[0]) write_str(g_uf_unit, "ua\n");
+    } else if (uf_unit_locked() || (pinned && *is_ua)) {
+        *is_ua = 1;
         *ma = v / 1000;
     } else {
         *is_ua = 0;
@@ -3119,6 +3213,10 @@ static int uf_engage(const char *proto)
     unlink(g_uf_soft);
     g_uf_soft_log_at = 0;
     g_uf_on = 1;
+    if (scr_active()) {
+        scr_release();
+        log_msg("D", "charge", "UFCS 接管后释放亮屏 FCC");
+    }
     snprintf(g_uf_proto, sizeof g_uf_proto, "%s", proto);
     g_uf_ma = ma;
     g_uf_ua = is_ua;
@@ -3342,6 +3440,36 @@ static const char *pd_band_str(int b)
 }
 
 /* 掉功率/输入降档事件监视（2 秒切片调用，只记不改） */
+static void pwr_drop_detail(char *out, size_t n)
+{
+    char udir[MAXPATH] = "", fcc[MAXPATH] = "", vbuf[32] = "?/?", fbuf[24] = "?";
+    const char *vp[2] = {
+        g_uf_proto[0] ? g_uf_proto : "ufcs",
+        (!strcmp(g_uf_proto, "pps")) ? "ufcs" : "pps"
+    };
+    for (int i = 0; i < 2; i++) {
+        if (uf_locate(vp[i], udir, sizeof udir) == 0) {
+            char fv_p[MAXPATH + 64], fa_p[MAXPATH + 64];
+            int fv = -1, fa = -1;
+            snprintf(fv_p, sizeof fv_p, "%s/force_val", udir);
+            snprintf(fa_p, sizeof fa_p, "%s/force_active", udir);
+            if (read_int(fv_p, &fv) == 0 && read_int(fa_p, &fa) == 0)
+                snprintf(vbuf, sizeof vbuf, "%d/%d", fv, fa);
+            else if (read_int(fv_p, &fv) == 0)
+                snprintf(vbuf, sizeof vbuf, "%d/?", fv);
+            else if (read_int(fa_p, &fa) == 0)
+                snprintf(vbuf, sizeof vbuf, "?/%d", fa);
+            break;
+        }
+    }
+    if (scr_fcc_node(fcc, sizeof fcc) == 0) {
+        int raw = -1;
+        if (read_int(fcc, &raw) == 0) snprintf(fbuf, sizeof fbuf, "%d", raw);
+    }
+    snprintf(out, n, "vote=%s fcc=%s lease=%s",
+             vbuf, fbuf, access(g_uf_lease, F_OK) == 0 ? "on" : "-");
+}
+
 static void pwr_drop_watch(void)
 {
     static int g_pd_miss = 0;
@@ -3382,8 +3510,10 @@ static void pwr_drop_watch(void)
     if (band >= 1) g_pd_vband = band;
     if (prev_band >= 2 && band >= 1 && band < prev_band) {
         if (g_pd_vdrop_at == 0 || now < g_pd_vdrop_at || now - g_pd_vdrop_at >= 30) {
+            char det[128];
             g_pd_vdrop_at = now ? now : 1;
-            log_msg("W", "charge", "输入降档：%s → %s", pd_band_str(prev_band), pd_band_str(band));
+            pwr_drop_detail(det, sizeof det);
+            log_msg("W", "charge", "输入降档：%s → %s (%s)", pd_band_str(prev_band), pd_band_str(band), det);
         }
     }
 
@@ -3398,10 +3528,12 @@ static void pwr_drop_watch(void)
 
     int prev = g_pd_prev_w;
     g_pd_prev_w = pb;
-    if (prev >= 12 && pb < 4) {
+    if (prev >= 12 && pb <= prev / 2) {
         if (g_pd_drop_at == 0 || now < g_pd_drop_at || now - g_pd_drop_at >= 30) {
+            char det[128];
             g_pd_drop_at = now ? now : 1;
-            log_msg("W", "charge", "掉功率：%dW → %dW", prev, pb);
+            pwr_drop_detail(det, sizeof det);
+            log_msg("W", "charge", "掉功率：%dW → %dW (%s)", prev, pb, det);
         }
         g_pd_low = 1;
     } else if (g_pd_low && pb >= 12) {
@@ -4141,6 +4273,8 @@ static void paths_init(void)
     snprintf(g_uf_cool, sizeof g_uf_cool, "%s/ufcs.cool", g_run);
     snprintf(g_uf_soft, sizeof g_uf_soft, "%s/ufcs.soft", g_run);
     snprintf(g_uf_state, sizeof g_uf_state, "%s/ufcs.state", g_run);
+    snprintf(g_uf_unit, sizeof g_uf_unit, "%s/ufcs.unit", g_data);
+    snprintf(g_cur_unit, sizeof g_cur_unit, "%s/cur.unit", g_data);
     snprintf(g_spoof_flag, sizeof g_spoof_flag, "%s/spoof.pending", g_run);
     snprintf(g_sensor, sizeof g_sensor, "%s/sensor", g_run);
     snprintf(g_hb, sizeof g_hb, "%s/hb", g_run);
