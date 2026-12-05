@@ -712,6 +712,8 @@ _st_overrides_manual=""
 _st_ufcs_auto=""
 _st_ufcs_mv=""
 _st_ufcs_t=""
+_st_ovp_guard=""
+_st_ovp_mv=""
 
 sd_state_load() {
     _sd_st_loaded=1
@@ -722,6 +724,7 @@ sd_state_load() {
     _st_cells_mode=""; _st_batt_spoof=""; _st_hot_cutoff=""
     _st_shell_temp_manual=""; _st_chg_unlock=""; _st_overrides_off=""; _st_overrides_manual=""
     _st_ufcs_auto=""; _st_ufcs_mv=""; _st_ufcs_t=""
+    _st_ovp_guard=""; _st_ovp_mv=""
     [ -f "$SD_STATE" ] || { _st_log_level=2; _sd_lv=2; return 0; }
     local k v
     while IFS='=' read -r k v; do
@@ -764,6 +767,8 @@ sd_state_get() {
         ufcs_auto)      printf '%s' "${_st_ufcs_auto:-${2:-1}}" ;;
         ufcs_mv)        printf '%s' "${_st_ufcs_mv:-${2:-4400}}" ;;
         ufcs_t)         printf '%s' "${_st_ufcs_t:-${2:-42}}" ;;
+        ovp_guard)      printf '%s' "${_st_ovp_guard:-${2:-1}}" ;;
+        ovp_mv)         printf '%s' "${_st_ovp_mv:-${2:-4575}}" ;;
         *)              printf '%s' "${2:-}" ;;
     esac
 }
@@ -4546,6 +4551,7 @@ sd_uf_engage() {
 
 sd_uf_tick() {
     local p rv="" lp="" _lu_orig="" _lu_u="" _sp="" _sma="" _smv="" tgt
+    [ -f "$SD_RUN/ovp.hold" ] && return 0
     sd_proto_forget
     sd_proto_resolve
     p=$_sd_proto
@@ -5339,6 +5345,79 @@ _sd_pd_drop_at=0
 _sd_pd_vdrop_at=0
 
 _sd_pd_det=""
+# 电压红线：过压为电芯不可逆损伤，仅做撤票收手并锁存到拔线，不写 CHG_DISABLE
+SD_OVP_WARN_DEF=4575
+SD_OVP_HARD=4610
+SD_OVP_RELEASE=4200
+SD_OVP_HOLD="$SD_RUN/ovp.hold"
+_sd_ovp_n=0
+
+# 单芯电压 mV（2S 整包按芯数折算）
+sd_ovp_mv() {
+    local v n=1
+    sd_ps_attr_v voltage_now || return 1
+    sd_uv_norm "$_sd_rv" || return 1
+    v=$(( _sd_rv / 1000 ))
+    case "$v" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$v" -ge 3000 ] || return 1
+    if [ "$v" -ge 6000 ]; then
+        n=1
+        sd_cells_resolve "" "" >/dev/null 2>&1 && [ "$_sd_rv" -ge 2 ] && n=$_sd_rv
+        v=$((v / n))
+    fi
+    _sd_rv=$v
+    return 0
+}
+
+_sd_ovp_fire() {
+    local mv="$1" kind="$2" warn="$3" why
+    [ "$kind" = hard ] && why="硬线 ${SD_OVP_HARD}mV 单拍" || why="连两拍超 ${warn}mV"
+    printf '%s|%s|%s\n' "$(_sd_now)" "$mv" "$kind" >"$SD_OVP_HOLD" 2>/dev/null
+    _sd_ovp_n=0
+    sd_uf_release "电压红线 ${mv}mV"
+    sd_warn charge "电压红线：${mv}mV 触发（$why），已撤票交还原厂，锁存到拔线"
+    return 0
+}
+
+sd_ovp_tick() {
+    local on mv warn
+
+    on=$(sd_state_get ovp_guard 1)
+    if [ "$on" != 1 ]; then
+        [ -f "$SD_OVP_HOLD" ] && rm -f "$SD_OVP_HOLD" 2>/dev/null
+        _sd_ovp_n=0
+        return 0
+    fi
+    warn=$(sd_state_int ovp_mv "$SD_OVP_WARN_DEF" 4300 4650)
+
+    if ! sd_usb_present; then
+        if [ -f "$SD_OVP_HOLD" ]; then
+            rm -f "$SD_OVP_HOLD" 2>/dev/null
+            _sd_ovp_n=0
+            sd_info charge "电压红线：已拔线，锁存解除"
+        fi
+        return 0
+    fi
+    [ -f "$SD_OVP_HOLD" ] && return 0
+
+    sd_ovp_mv || return 0
+    mv=$_sd_rv
+
+    [ "$mv" -le "$SD_OVP_RELEASE" ] && { _sd_ovp_n=0; return 0; }
+
+    if [ "$mv" -ge "$SD_OVP_HARD" ]; then
+        _sd_ovp_fire "$mv" hard "$warn"
+        return 0
+    fi
+    if [ "$mv" -ge "$warn" ]; then
+        _sd_ovp_n=$((_sd_ovp_n + 1))
+        [ "$_sd_ovp_n" -ge 2 ] && _sd_ovp_fire "$mv" soft "$warn"
+        return 0
+    fi
+    _sd_ovp_n=0
+    return 0
+}
+
 _sd_pwr_detail() {
     local fv="" fa="" fcc="" lease="-"
     [ -f "$SD_UF_LEASE" ] && lease=on

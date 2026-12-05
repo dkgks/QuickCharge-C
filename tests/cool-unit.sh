@@ -657,6 +657,27 @@ echo "$out" | grep -q 'vote=.*fcc=.*lease=' && ok "掉功率/降档日志含 vot
 grep -q '疑似冲突' "$MOD/customize.sh" && bad "customize.sh 仍含冲突模块扫描告警" || ok "customize.sh 已移除冲突模块误报扫描"
 grep -qE 'SD_QQ_URL|am start' "$MOD/customize.sh" && bad "customize.sh 误合入 QQ 群弹窗" || ok "customize.sh 无 QQ 群跳浏览器弹窗"
 
+echo "[18] v3.1.28 回归：慢开机不退出 / _sd_temp_fail / uninstall -a / WebUI 6项 / ovp CLI"
+grep -q '继续启动（守护内会再等一轮）' "$MOD/service.sh" && ok "service.sh 慢开机超时继续启动" || bad "service.sh 仍含 boot 超时退出"
+grep -q 'boot_completed 未在 60s 内就绪，退出' "$MOD/service.sh" && bad "service.sh 残留超时退出" || ok "service.sh 无超时退出残留"
+grep -q '_sd_temp_fail=\$((_sd_temp_fail + 1))' "$MOD/service.sh" && ok "service.sh _sd_temp_fail 正确递增" || bad "service.sh 缺 _sd_temp_fail 递增"
+grep -qE 'grep -qaE .*service\\\.sh\|qcmon' "$MOD/uninstall.sh" && ok "uninstall.sh 使用 grep -qaE 读 cmdline" || bad "uninstall.sh cmdline 未用 -a"
+grep -q 'ovp.hold' "$MOD/uninstall.sh" && ok "uninstall.sh 清理 ovp.hold" || bad "uninstall.sh 未清 ovp.hold"
+for _pat in 'max="100"' 'lastBatt' 'textContent = summary' 'hzCustom' '3000' '读数失败'; do
+    grep -q "$_pat" "$MOD/webroot/index.html" && ok "index.html 含 $_pat" || bad "index.html 缺 $_pat"
+done
+
+setup
+SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
+SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$MOD \
+    sh "$MOD/action.sh" ovp 4500 >/dev/null 2>&1
+chk "action.sh ovp 4500 写入 state.conf" \
+    "$(grep '^ovp_mv=' "$BASE/data/state.conf" | cut -d= -f2)" "4500"
+SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
+SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$MOD \
+    sh "$MOD/action.sh" status 2>/dev/null | grep -q '电压红线  4500mV' \
+    && ok "action.sh status 显示电压红线 4500mV" || bad "action.sh status 缺电压红线"
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

@@ -32,6 +32,7 @@ Quick Charge (QC) 控制入口。
   ufcs <on|off>                UFCS / PPS 自动提流（默认开；检测到公有快充就接管）
   ufcs mv <4000-4600>          目标电池电压 mV
   ufcs t <36-60>               提流熔断温度 ℃
+  ovp <on|off|4300-4650>       电压红线：单芯超阈值撤票交还原厂（默认 4575，0 关）
   tiers                        充电阶梯诊断：列出所有能限流的节点与当前值
   level <on|off>               诊断日志开关（默认开，开启即详细级；off 仅留错误）
   logs [e|w|i|d|boot|daemon|N] 查看日志
@@ -108,6 +109,17 @@ sd_do_status() {
         printf '高温保护  %s℃（真实 ≥%s℃ 撤回伪装，降 3℃ 恢复）\n' "$hc" "$hc"
     else
         printf '高温保护  关闭（纯极速，不按温度撤回）\n'
+    fi
+    if [ "$(sd_state_get ovp_guard 1)" = 1 ]; then
+        if [ -f "$SD_RUN/ovp.hold" ]; then
+            printf '电压红线  %smV · 已触发，锁存到拔线（已撤票交还原厂）\n' \
+                "$(sd_state_int ovp_mv 4575 4300 4650)"
+        else
+            printf '电压红线  %smV 连两拍 / 4610mV 单拍（撤票交还原厂，锁存到拔线）\n' \
+                "$(sd_state_int ovp_mv 4575 4300 4650)"
+        fi
+    else
+        printf '电压红线  关闭\n'
     fi
     printf '温度哨兵  %s %s℃  [%s]\n' "$sz" "${real:--}" "${src:-未读到}"
     [ "$_sd_screen_ticks" -gt 0 ] || { sd_screen_tick; sd_screen_tick; }
@@ -578,6 +590,28 @@ case "$1" in
                       echo "熔断温度 -> ${v}℃" ;;
                  *)   echo "用法：ufcs on|off|mv <4000-4600>|t <36-60>"; exit 1 ;;
              esac ;;
+    ovp)     shift
+             _ov=${1:-}
+             case "$_ov" in
+                 ''|on|1)
+                     sd_state_set ovp_guard 1 || { echo "写入 state.conf 失败" >&2; exit 1; }
+                     rm -f "$SD_RUN/ovp.hold" 2>/dev/null
+                     sd_info cmd "电压红线 → 开启"
+                     echo "电压红线 -> 开启（$(sd_state_int ovp_mv 4575 4300 4650)mV 连两拍 / 4610mV 单拍）" ;;
+                 off|0)
+                     sd_state_set ovp_guard 0 || { echo "写入 state.conf 失败" >&2; exit 1; }
+                     rm -f "$SD_RUN/ovp.hold" 2>/dev/null
+                     sd_info cmd "电压红线 → 关闭"
+                     echo "电压红线 -> 关闭" ;;
+                 *)
+                     case "$_ov" in *[!0-9]*) echo "用法: ovp on|off|4300-4650"; exit 1 ;; esac
+                     { [ "$_ov" -ge 4300 ] && [ "$_ov" -le 4650 ]; } || { echo "阈值需为 4300~4650 的整数"; exit 1; }
+                     sd_state_set ovp_guard 1 || { echo "写入 state.conf 失败" >&2; exit 1; }
+                     sd_state_set ovp_mv "$_ov" || { echo "写入 state.conf 失败" >&2; exit 1; }
+                     rm -f "$SD_RUN/ovp.hold" 2>/dev/null
+                     sd_info cmd "电压红线 → ${_ov}mV"
+                     echo "电压红线 -> ${_ov}mV 连两拍（硬线固定 4610mV）" ;;
+             esac ;;
     power)   sd_power_json ;;
     chg)     if sd_use_c; then
                  "$MODDIR/bin/qcmon" chg 2>/dev/null || sd_chg_line
@@ -669,7 +703,7 @@ case "$1" in
         sd_hz_restore
         sd_umount_overrides purge
         printf '0\n' 2>/dev/null >"$SD_DATA/boot.count"
-        rm -f "$SD_STATE" "$SD_DATA/ufcs.unit" "$SD_DATA/cur.unit" 2>/dev/null
+        rm -f "$SD_STATE" "$SD_DATA/ufcs.unit" "$SD_DATA/cur.unit" "$SD_RUN/ovp.hold" 2>/dev/null
         sd_info cmd "已恢复初始状态"
         echo "已恢复初始状态，建议重启" ;;
     "")

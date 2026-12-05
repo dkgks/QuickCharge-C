@@ -1230,6 +1230,92 @@ chk "C: thermal_zone2.real 缓存挂前真值 45" "$(tr -d ' \r\n' <"$BASE/data/
 daemon_stop
 [ ! -e "$BASE/data/run/thermal_zone2.real" ] && ok "C: 停服清理 thermal_zone2.real" || bad "C: 未清理 thermal_zone2.real"
 
+echo "[33] v3.1.28 C 侧回归：电压红线 OVP / SIGHUP 重载不退出 / 删 state.conf 回默认"
+# 33a. 单芯硬线 4620mV 触发锁存 + 撤 UFCS 票 + 拔线解锁
+setup
+state charge 30
+mkdir -p "$ROOT/proc/oplus-votable/UFCS_CURR" \
+         "$ROOT/sys/class/oplus_mms/ufcs" \
+         "$ROOT/sys/class/oplus_mms/pps" \
+         "$ROOT/sys/class/oplus_mms/vooc" \
+         "$ROOT/sys/class/oplus_mms/pd"
+for _mp in ufcs pps vooc pd; do
+    printf '0\n' >"$ROOT/sys/class/oplus_mms/$_mp/item_id"
+    printf '0\n' >"$ROOT/sys/class/oplus_mms/$_mp/data"
+done
+printf '1\n'       >"$ROOT/sys/class/oplus_mms/ufcs/data"
+printf '1500000\n' >"$ROOT/proc/oplus-votable/UFCS_CURR/force_val"
+printf '0\n'       >"$ROOT/proc/oplus-votable/UFCS_CURR/force_active"
+printf '1\n'       >"$ROOT/sys/class/power_supply/usb/online"
+printf '8850000\n' >"$ROOT/sys/class/power_supply/usb/voltage_now"
+printf '4620000\n' >"$ROOT/sys/class/power_supply/battery/voltage_now"
+screen_on
+daemon_start
+sleep 5
+[ -f "$BASE/data/run/ovp.hold" ] && ok "C: 单芯 4620mV 触发 ovp.hold" || bad "C: ovp.hold 未触发"
+chk "C: ovp.hold 记录 hard" "$(cut -d'|' -f3 "$BASE/data/run/ovp.hold" 2>/dev/null)" "hard"
+chk "C: OVP 撤票 force_active=0" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "0"
+[ ! -f "$BASE/data/run/ufcs.lease" ] && ok "C: OVP 锁存期间未重夺 ufcs.lease" || bad "C: OVP 锁存期间误重夺票"
+
+printf 'Discharging\n' >"$ROOT/sys/class/power_supply/battery/status"
+printf '0\n'           >"$ROOT/sys/class/power_supply/usb/online"
+printf '0\n'           >"$ROOT/sys/class/power_supply/usb/voltage_now"
+sleep 4
+[ ! -f "$BASE/data/run/ovp.hold" ] && ok "C: 拔线后清掉 ovp.hold" || bad "C: 拔线后 ovp.hold 残留"
+daemon_stop
+
+# 33b. 2S 折算（8300/6000 不触发，9200 连两拍 soft 触发）与 ovp_guard=0 关闭
+setup
+state static 30
+printf 'cells_mode=2\n' >>"$BASE/data/state.conf"
+printf '1\n'        >"$ROOT/sys/class/power_supply/usb/online"
+printf '6000000\n'  >"$ROOT/sys/class/power_supply/battery/voltage_now"
+daemon_start
+sleep 4
+[ ! -f "$BASE/data/run/ovp.hold" ] && ok "C: 2S 6000mV 边界不误触发" || bad "C: 2S 6000mV 误触发"
+printf '8300000\n'  >"$ROOT/sys/class/power_supply/battery/voltage_now"
+sleep 4
+[ ! -f "$BASE/data/run/ovp.hold" ] && ok "C: 2S 8300mV 不触发" || bad "C: 2S 8300mV 误触发"
+printf '9200000\n'  >"$ROOT/sys/class/power_supply/battery/voltage_now"
+sleep 5
+[ -f "$BASE/data/run/ovp.hold" ] && ok "C: 2S 9200mV (4600/芯) 触发 ovp.hold" || bad "C: 2S 9200mV 未触发"
+chk "C: 2S 触发记 soft" "$(cut -d'|' -f3 "$BASE/data/run/ovp.hold" 2>/dev/null)" "soft"
+daemon_stop
+
+setup
+state static 30
+printf 'ovp_guard=0\n' >>"$BASE/data/state.conf"
+printf '1\n'        >"$ROOT/sys/class/power_supply/usb/online"
+printf '4620000\n'  >"$ROOT/sys/class/power_supply/battery/voltage_now"
+daemon_start
+sleep 4
+[ ! -f "$BASE/data/run/ovp.hold" ] && ok "C: ovp_guard=0 时不触发" || bad "C: ovp_guard=0 仍触发"
+daemon_stop
+
+# 33c. SIGHUP 重载不杀守护 + 删 state.conf 后回默认值
+setup
+state static 25
+screen_on
+daemon_start
+sleep 3
+_pid=$(cat "$BASE/data/run/daemon.pid" 2>/dev/null)
+kill -HUP "$_pid" 2>/dev/null
+sleep 2
+if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
+    ok "C: SIGHUP 后守护进程保持存活"
+else
+    bad "C: SIGHUP 误杀守护 (pid=${_pid:-?})"
+fi
+has  "C: SIGHUP 记重载日志" "收到重载信号" "$BASE/data/log.txt"
+nhas "C: SIGHUP 未触发守护退出" "守护已停止" "$BASE/data/log.txt"
+
+rm -f "$BASE/data/state.conf"
+kill -HUP "$_pid" 2>/dev/null
+sleep 3
+set -- $(cat "$BASE/data/run/sensor" 2>/dev/null)
+chk "C: 删 state.conf 后 conf_load 恢复默认 mode=off" "${6:-}" "off"
+daemon_stop
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

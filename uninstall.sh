@@ -19,7 +19,7 @@ case "$pid" in
     ''|*[!0-9]*) ;;
     *)
         if [ "$pid" -gt 1 ] && kill -0 "$pid" 2>/dev/null; then
-            if [ -r "/proc/$pid/cmdline" ] && ! grep -qE 'service\.sh|qcmon' "/proc/$pid/cmdline" 2>/dev/null; then
+            if [ -r "/proc/$pid/cmdline" ] && ! grep -qaE 'service\.sh|qcmon' "/proc/$pid/cmdline" 2>/dev/null; then
                 :
             else
                 kill -TERM "$pid" 2>/dev/null
@@ -191,6 +191,7 @@ if [ -f "$SD_RUN/ufcs.lease" ]; then
     fi
 fi
 
+rm -f "$SD_RUN/ovp.hold" 2>/dev/null
 rm -rf "$SD_DATA" 2>/dev/null
 
 exit 0

@@ -47,6 +47,11 @@ enum { C_OTHER = 0, C_BATTERY, C_SHELL, C_CORE, C_BOARD };
 
 static const char *CLS_NAME[] = { "other", "battery", "shell", "core", "board" };
 
+/* 电压红线阈值：单芯 mV */
+#define OVP_WARN_DEF 4575
+#define OVP_HARD     4610
+#define OVP_RELEASE  4200
+
 typedef struct {
     char path[MAXPATH];
     char type[64];
@@ -64,6 +69,11 @@ static int g_sh_n = 0;
 static int g_sh_scanned = 0;
 
 /* 配置，键名与 state.conf 相同 */
+/* 电压红线阈值：单芯 mV */
+#define OVP_WARN_DEF 4575
+#define OVP_HARD     4610
+#define OVP_RELEASE  4200
+
 typedef struct {
     char temp_mode[16];
     int shell_temp;      /* 0=off */
@@ -81,6 +91,8 @@ typedef struct {
     int ufcs_auto;       /* 1=auto(default), 0=off */
     int ufcs_mv;         /* 4000-4600 */
     int ufcs_t;          /* 36-60 */
+    int ovp_guard;       /* 1=电压红线开启 */
+    int ovp_mv;          /* 软线阈值，单芯 mV (4300-4650) */
 } conf_t;
 
 static conf_t g_c;
@@ -111,7 +123,7 @@ static char g_shellproc[MAXPATH];
 static char g_scr_orig[320], g_scr_way[320], g_scr_fail[320], g_scr_bad[320], g_fcc_norm[320], g_fcc_node[320];
 static char g_unlock_orig[320];
 static char g_uf_lease[320], g_uf_hold[320], g_uf_cool[320], g_uf_soft[320], g_uf_state[320];
-static char g_uf_unit[320], g_cur_unit[320];
+static char g_uf_unit[320], g_cur_unit[320], g_ovp_hold[320];
 static char g_spoof_flag[320];
 static char g_sensor[320];
 static char g_hb[320];
@@ -338,6 +350,8 @@ static void conf_defaults(void)
     g_c.ufcs_auto = 1;
     g_c.ufcs_mv = 4400;
     g_c.ufcs_t = 42;
+    g_c.ovp_guard = 1;
+    g_c.ovp_mv = OVP_WARN_DEF;
 }
 
 static int parse_i(const char *v, int def)
@@ -353,13 +367,11 @@ static int parse_i(const char *v, int def)
 /* 只读 state.conf 里仍在用的键，删掉的键（wall/aggr/curr_max 等）出现也不认 */
 static void conf_load(void)
 {
-    FILE *f = fopen(g_state, "r");
-    if (!f) {
-        if (errno == ENOENT || g_c.tick == 0) conf_defaults();
-        return;
-    }
-    char line[MAXLINE];
+    /* 先回到默认值，再按文件覆盖：state.conf 被删时不能沿用内存里的旧配置。 */
     conf_defaults();
+    FILE *f = fopen(g_state, "r");
+    if (!f) return;
+    char line[MAXLINE];
     while (fgets(line, sizeof line, f)) {
         char *p = line;
         while (*p == ' ' || *p == '\t') p++;
@@ -387,6 +399,8 @@ static void conf_load(void)
         else if (!strcmp(k, "ufcs_auto")) g_c.ufcs_auto = parse_i(v, 1);
         else if (!strcmp(k, "ufcs_mv")) g_c.ufcs_mv = parse_i(v, 4400);
         else if (!strcmp(k, "ufcs_t")) g_c.ufcs_t = parse_i(v, 42);
+        else if (!strcmp(k, "ovp_guard")) g_c.ovp_guard = parse_i(v, 1);
+        else if (!strcmp(k, "ovp_mv")) g_c.ovp_mv = parse_i(v, OVP_WARN_DEF);
     }
     fclose(f);
 
@@ -398,6 +412,8 @@ static void conf_load(void)
     g_c.ufcs_auto = (g_c.ufcs_auto == 0) ? 0 : 1;
     if (g_c.ufcs_mv < 4000 || g_c.ufcs_mv > 4600) g_c.ufcs_mv = 4400;
     if (g_c.ufcs_t < 36 || g_c.ufcs_t > 60) g_c.ufcs_t = 42;
+    g_c.ovp_guard = (g_c.ovp_guard == 0) ? 0 : 1;
+    if (g_c.ovp_mv < 4300 || g_c.ovp_mv > 4650) g_c.ovp_mv = OVP_WARN_DEF;
     if (g_c.temp_mode[0] == 0) snprintf(g_c.temp_mode, sizeof g_c.temp_mode, "off");
     /* dyn 是旧键值，等价 static */
     if (!strcmp(g_c.temp_mode, "dyn")) snprintf(g_c.temp_mode, sizeof g_c.temp_mode, "static");
@@ -406,8 +422,20 @@ static void conf_load(void)
 /* 只改一行，其余保留。用于 batt_spoof 自行关闭等场景 */
 static int state_set(const char *k, const char *v)
 {
-    char buf[8192], out[8192], tmp[340], lk[320], pidf[340];
+    char tmp[340], lk[320], pidf[340];
+    struct stat sb;
+    size_t cap = 8192;
     int locked = 0, rc = -1;
+    char *buf = NULL, *out = NULL;
+
+    /* 按现有文件大小动态分配，避免 state.conf 超 8KB 静默截断 */
+    if (stat(g_state, &sb) == 0 && sb.st_size > 0) cap = (size_t)sb.st_size + 4096;
+    if (cap < 8192) cap = 8192;
+    if (cap > 262144) cap = 262144;
+    buf = malloc(cap);
+    out = malloc(cap);
+    if (!buf || !out) { free(buf); free(out); return -1; }
+
     snprintf(lk, sizeof lk, "%s/.state.lock", g_data);
     snprintf(pidf, sizeof pidf, "%s/pid", lk);
     for (int i = 0; i <= 40; i++) {
@@ -446,13 +474,15 @@ static int state_set(const char *k, const char *v)
     }
     if (!locked) {
         log_msg("W", "state", "状态锁获取失败，本次写入丢弃: %s=%s", k, v);
+        free(buf);
+        free(out);
         return -1;
     }
 
     int fd = open(g_state, O_RDONLY | O_CLOEXEC);
     ssize_t r = 0;
     if (fd >= 0) {
-        r = read(fd, buf, sizeof buf - 1);
+        r = read(fd, buf, cap - 1);
         close(fd);
         if (r < 0) r = 0;
     }
@@ -471,12 +501,12 @@ static int state_set(const char *k, const char *v)
         tmpk[kl] = 0;
         int w = (kl < len && !strcmp(tmpk, k));
         if (w) {
-            int n = snprintf(out + o, sizeof out - o, "%s=%s\n", k, v);
-            if (n < 0 || (size_t)n >= sizeof out - o) goto done;
+            int n = snprintf(out + o, cap - o, "%s=%s\n", k, v);
+            if (n < 0 || (size_t)n >= cap - o) goto done;
             o += (size_t)n;
             found = 1;
         } else {
-            if (len >= sizeof out - o) goto done;
+            if (len >= cap - o) goto done;
             memcpy(out + o, p, len);
             o += len;
         }
@@ -484,8 +514,8 @@ static int state_set(const char *k, const char *v)
         p = nl + 1;
     }
     if (!found) {
-        int n = snprintf(out + o, sizeof out - o, "%s=%s\n", k, v);
-        if (n < 0 || (size_t)n >= sizeof out - o) goto done;
+        int n = snprintf(out + o, cap - o, "%s=%s\n", k, v);
+        if (n < 0 || (size_t)n >= cap - o) goto done;
         o += (size_t)n;
     }
     out[o] = 0;
@@ -495,6 +525,8 @@ static int state_set(const char *k, const char *v)
     if (rename(tmp, g_state) < 0) { unlink(tmp); goto done; }
     rc = 0;
 done:
+    free(buf);
+    free(out);
     if (locked) {
         char pb[32] = "";
         int own = 0;
@@ -1153,6 +1185,11 @@ static void shell_scan(void)
     }
     g_sh_scanned = 1;
 }
+
+/* 电压红线阈值：单芯 mV */
+#define OVP_WARN_DEF 4575
+#define OVP_HARD     4610
+#define OVP_RELEASE  4200
 
 typedef struct {
     int n;
@@ -3244,6 +3281,8 @@ static void uf_recover(void)
 
 static void uf_tick(void)
 {
+    if (access(g_ovp_hold, F_OK) == 0) return;
+
     char proto[16] = "";
     int prc = uf_proto(proto, sizeof proto);
 
@@ -3540,6 +3579,106 @@ static void pwr_drop_watch(void)
         g_pd_low = 0;
         log_msg("I", "charge", "功率恢复：%dW", pb);
     }
+}
+
+/* ------------------------------------------------------------------ 电压红线 */
+
+static int g_ovp_n = 0;
+
+static int usb_present(void)
+{
+    char p[MAXPATH + 64], b[32];
+    const char *names[] = { "online", "present", NULL };
+    int saw_zero = 0;
+    for (int t = 0; t < 2; t++) {
+        const char *base = (t == 0) ? g_oplus_usb : g_ps;
+        if (!base[0]) continue;
+        for (int i = 0; names[i]; i++) {
+            if (t == 0) snprintf(p, sizeof p, "%s/%s", base, names[i]);
+            else        snprintf(p, sizeof p, "%s/usb/%s", base, names[i]);
+            if (read_line(p, b, sizeof b) == 0 && b[0]) {
+                char *e = b + strlen(b);
+                while (e > b && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ')) *--e = 0;
+                if (!strcmp(b, "1") || !strcmp(b, "Y") || !strcmp(b, "y") ||
+                    !strcmp(b, "yes") || !strcmp(b, "true")) return 1;
+                if (!strcmp(b, "0") || !strcmp(b, "N") || !strcmp(b, "n") ||
+                    !strcmp(b, "no") || !strcmp(b, "false")) saw_zero = 1;
+            }
+        }
+    }
+    if (saw_zero) return 0;
+
+    long vusb = -1;
+    if (!g_oplus_usb[0] || (snprintf(p, sizeof p, "%s/voltage_now", g_oplus_usb), path_num(p, &vusb) < 0)) {
+        snprintf(p, sizeof p, "%s/usb/voltage_now", g_ps);
+        path_num(p, &vusb);
+    }
+    if (vusb > 0) vusb = uv_norm(vusb);
+    if (vusb >= 4000000L && chg_input(1, -1, 0) >= 100000L) return 1;
+
+    char st[32] = "";
+    batt_status(st, sizeof st);
+    return (!strcmp(st, "Charging") || !strcmp(st, "Full")) ? 1 : 0;
+}
+
+static int ovp_mv(void)
+{
+    long v = 0;
+    if (ps_num("voltage_now", &v) < 0 || v <= 0) return -1;
+    long v_uv = uv_norm(v);
+    long mv = v_uv / 1000;
+    if (mv < 3000) return -1;
+    if (mv >= 6000) {
+        int n = cells_resolve(v_uv);
+        if (n >= 2) mv /= n;
+    }
+    return (int)mv;
+}
+
+static void ovp_fire(int mv, int hard, int warn)
+{
+    char b[96];
+    snprintf(b, sizeof b, "%ld|%d|%s\n", (long)uf_now_s(), mv, hard ? "hard" : "soft");
+    write_str(g_ovp_hold, b);
+    g_ovp_n = 0;
+    uf_release("电压红线");
+    if (hard)
+        log_msg("W", "charge", "电压红线：%dmV 触发（硬线 %dmV 单拍），已撤票交还原厂，锁存到拔线",
+                mv, OVP_HARD);
+    else
+        log_msg("W", "charge", "电压红线：%dmV 触发（连两拍超 %dmV），已撤票交还原厂，锁存到拔线",
+                mv, warn);
+}
+
+static void ovp_tick(void)
+{
+    if (!g_c.ovp_guard) {
+        if (access(g_ovp_hold, F_OK) == 0) unlink(g_ovp_hold);
+        g_ovp_n = 0;
+        return;
+    }
+    if (!usb_present()) {
+        if (access(g_ovp_hold, F_OK) == 0) {
+            unlink(g_ovp_hold);
+            g_ovp_n = 0;
+            log_msg("I", "charge", "电压红线：已拔线，锁存解除");
+        }
+        return;
+    }
+    if (access(g_ovp_hold, F_OK) == 0) return;
+
+    int mv = ovp_mv();
+    if (mv < 0) return;
+    if (mv <= OVP_RELEASE) { g_ovp_n = 0; return; }
+
+    int warn = g_c.ovp_mv;
+    if (warn < 4300 || warn > 4650) warn = OVP_WARN_DEF;
+    if (mv >= OVP_HARD) { ovp_fire(mv, 1, warn); return; }
+    if (mv >= warn) {
+        if (++g_ovp_n >= 2) ovp_fire(mv, 0, warn);
+        return;
+    }
+    g_ovp_n = 0;
 }
 
 /* ------------------------------------------------------------------ 屏幕 */
@@ -3897,6 +4036,27 @@ static int hz_guard(void)
     if (peak == v) { g_hz_bad = 0; return 1; }
     g_hz_bad++;
     return 2;
+}
+
+static void hz_boot(void)
+{
+    if (g_sys[0]) return;
+    int want = hz_want();
+    if (!want) return;
+
+    int peak = -1, mn = -1;
+    if (hz_read_pair(&peak, &mn) < 0) return;
+    if (peak == want) {
+        if (g_c.hz_hard) hz_mcfr_on();
+        return;
+    }
+    char c[256];
+    snprintf(c, sizeof c, "settings put system peak_refresh_rate %d 2>/dev/null", want);
+    if (system(c) < 0) { /* settings 不存在时忽略 */ }
+    snprintf(c, sizeof c, "settings put system min_refresh_rate %d 2>/dev/null", want);
+    if (system(c) < 0) { /* settings 不存在时忽略 */ }
+    if (g_c.hz_hard) hz_mcfr_on();
+    log_msg("I", "boot", "刷新率被系统重置，已补写 %dHz", want);
 }
 
 /* ------------------------------------------------------------------ 描述同步 */
@@ -4275,6 +4435,7 @@ static void paths_init(void)
     snprintf(g_uf_state, sizeof g_uf_state, "%s/ufcs.state", g_run);
     snprintf(g_uf_unit, sizeof g_uf_unit, "%s/ufcs.unit", g_data);
     snprintf(g_cur_unit, sizeof g_cur_unit, "%s/cur.unit", g_data);
+    snprintf(g_ovp_hold, sizeof g_ovp_hold, "%s/ovp.hold", g_run);
     snprintf(g_spoof_flag, sizeof g_spoof_flag, "%s/spoof.pending", g_run);
     snprintf(g_sensor, sizeof g_sensor, "%s/sensor", g_run);
     snprintf(g_hb, sizeof g_hb, "%s/hb", g_run);
@@ -4473,6 +4634,7 @@ static int loop_once(int *mode_changed)
     int hot_cut = hot_cutoff_check();
     chg_snapshot(charging);
     pwr_drop_watch();
+    ovp_tick();
 
     if (!hot_cut) {
         uf_tick();
@@ -4880,8 +5042,8 @@ int main(int argc, char **argv)
     sa.sa_handler = on_term;
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGHUP, &sa, NULL);
     sa.sa_handler = on_usr1;
+    sigaction(SIGHUP, &sa, NULL);    /* daemon_kick 发 SIGHUP 重载，不能当成终止 */
     sigaction(SIGUSR1, &sa, NULL);   /* action.sh 每改一次配置都会发，不能让它退出 */
 
     conf_load();
@@ -4892,6 +5054,7 @@ int main(int argc, char **argv)
     sync_desc();
     log_msg("I", "daemon", "qcmon %s 启动：tick=%ds mode=%s", VER, g_c.tick, g_c.temp_mode);
     if (g_c.log_level >= 1) log_env();
+    hz_boot();
 
     if (g_moddir[0]) {
         snprintf(g_service_sh, sizeof g_service_sh, "%s/service.sh", g_moddir);
@@ -4917,10 +5080,13 @@ int main(int argc, char **argv)
                 if (errno != EINTR) break;
             }
             left -= step;
-            if (left > 0 && !g_stop && !g_reload && !g_hot_cut) {
+            if (left > 0 && !g_stop && !g_reload) {
                 conf_load();
-                uf_tick();
-                pwr_drop_watch();
+                ovp_tick();
+                if (!g_hot_cut) {
+                    uf_tick();
+                    pwr_drop_watch();
+                }
             }
         }
         if (g_reload) {

@@ -1,25 +1,23 @@
-# Quick Charge v3.1.27-c (Native C)
+# Quick Charge v3.1.28-c (Native C)
 
-选择性合入上游 `XiaohaoQvQ/QuickCharge` `v3.2.19`–`v3.2.21`（`88cd0e70`..`b67286bc`）中的 8 项高价值稳定性与精确度修复并 1:1 移植至原生 ARM64 守护进程 `qcmon`，同时移除 `customize.sh` 刷入期冲突模块关键词误报扫描（零跳转弹窗），继续保留全部 Fork 特性与 `/proc/shell-temp` 闭环校验（`versionCode: 3012700`）。
+采用稳健合入策略（方案 A），同步上游 `XiaohaoQvQ/QuickCharge` / `QuickCharge-C` `v3.2.24`–`v3.2.26` 中的原生 `qcmon` 电压红线 OVP 保护、`SIGHUP` 重载、动态配置写入、慢开机容错及 WebUI 体验修复，继续保持 `cool_down` 只读与 Fork 全部闭环特性（`versionCode: 3012800`）。
 
 ## 主要变更
 
-- **原生 `qcmon` 壳温状态与挂前真值缓存**：
-  - `shell_emul` 改为仅当 `shell_apply(celsius) == 0 && g_sh_ok == 1` 时置 `g_emul_ok = 1`；同步更新 WebUI `rewritten()`，确保 `emul_ok` 准确反映壳温传感器实际回读压制状态。
-  - `spoof_one` 卸载/挂载前缓存挂前真实温度到 `run/<zone>.real`（`spoof_unlink_zone` 同步清理），`sentinel_temp` 统一优先读取 `.real` 真值（电池同时走电量计优先），使 `shell_target`、遥测与 `hot_cutoff` 均不受已挂载假温度干扰。
-- **原生电流单位锁定与精确判别**：
-  - `chg_current` 升级为 `cur_norm_batt`：`>50000` 样本自动持久化 `data/cur.unit=ua`（保留 1S 80–100W+ 快充裕量），`≤50000` 且未锁定时需 `Charging/Full` + `bcc_current` 同量级或 `capacity < 85%` 旁证才按 mA 放大，彻底消除待机/满电 `8000µA` 误报 `8A`。
-  - `scr_read_ma` 引入 `scr_is_ma_node` 白名单，区分标准 `/power_supply/`（µA）与 `bcc_*`/`chg_current_max`（mA），避免 `50000` µA 被当成 `50000mA`。
-- **原生 UFCS / PPS 单位锁定与立即让位**：
-  - `uf_read_pinned` 阈值收紧至 `>12000` 并持久化 `data/ufcs.unit=ua`（`action.sh reset` 同步清理 `ufcs.unit` 与 `cur.unit`）。
-  - `uf_engage` 接管成功时立即调用 `scr_release()` 释放亮屏 FCC 节点占用。
-- **相对折半掉功率诊断与覆盖层重构**：
-  - `pwr_drop_watch` 改为 `prev >= 12 && pb <= prev / 2` 相对折半触发，并在「掉功率」与「输入降档」日志中附带 `vote=<fv>/<fa> fcc=<val> lease=<on|->`。
-  - 同步 `action.sh batt` 开关重建覆盖层、`action.sh check` 电流原始读数诊断及 `customize.sh` 无误报精简。
-- **测试覆盖**：`tests/c-test.sh` 新增第 `[32]` 组 C 原生回归测试，连同 Shell 单元测试全部接入 GitHub Actions CI。
+- **原生 `qcmon` 电池电压红线 OVP 保护（源自 `v3.2.24`）**：
+  - 新增 `usb_present()`、`ovp_mv()`、`ovp_fire()` 与 `ovp_tick()`，在主循环与 2 秒切片持续运行（支持 `ovp_guard` 与 `ovp_mv` 配置加载/夹紧）。
+  - 单芯软线 `4575mV`（`4300–4650mV`）连续两拍或硬线 `4610mV` 单拍触发（双电芯 `≥6000mV` 按芯数折算），立即 `uf_release` 撤票并写 `run/ovp.hold` 锁存至拔线（`uf_tick()` 在锁存期跳过接管）；不写 `CHG_DISABLE`、不强改 `cool_down`。
+- **原生守护信号与配置可靠性修复（源自 `v3.2.25`）**：
+  - 修复 `qcmon.c` 将 `SIGHUP` 错误绑定到 `on_term` 的缺陷，改为与 `SIGUSR1` 同绑 `on_usr1`，彻底解决设置改写触发 `SIGHUP` 后误杀守护并走 `restore_all()` 还原的问题。
+  - `state_set()` 改为按 `state.conf` 文件大小动态分配缓冲区（`8KB–256KB`），消除配置超 `8KB` 截断风险。
+  - `conf_load()` 改为每次读取前无条件恢复默认值，确保 `state.conf` 被删除时不再沿用内存旧配置。
+  - 新增 `hz_boot()`，真机守护启动时校验并补写被系统重置的刷新率（在测试模式下安全跳过）。
+- **慢开机容错、卸载与 WebUI 修复（源自 `v3.2.25`–`v3.2.26`）**：
+  - 同步 `service.sh` `boot_completed` 超时不退出与 `_sd_temp_fail` 递增、`uninstall.sh` `grep -qaE` 与清理 `ovp.hold`、`action.sh ovp` 命令行及 WebUI 6 项修复。
+- **测试覆盖**：新增 `tests/ovp-unit.sh` 并在 `tests/c-test.sh` 新增第 `[33]` 组原生测试（OVP 触发/折算/拔线解锁、`SIGHUP` 重载存活、删除 `state.conf` 回默认值），全部接入 GitHub Actions CI（QEMU + ARM64 实编译）。
 
 ## 发布产物
 
-- `QuickCharge-v3.1.27-c.zip`：内置 ARM64 `bin/qcmon` 的完整可刷入模块包
+- `QuickCharge-v3.1.28-c.zip`：内置 ARM64 `bin/qcmon` 的完整可刷入模块包
 - `update.json`：模块在线更新元数据
 - `RELEASE.md`：本版本更新说明

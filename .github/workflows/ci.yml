@@ -36,7 +36,7 @@ jobs:
 
       - name: Run unit tests
         run: |
-          for t in chg-unit cool-unit mount-unit zone-rank ufcs-unit tiers-log-unit; do
+          for t in chg-unit cool-unit ovp-unit mount-unit zone-rank ufcs-unit tiers-log-unit; do
             echo "=== $t ==="
             sh "tests/$t.sh"
           done

@@ -171,6 +171,7 @@ sd_daemon() {
             if [ "$left" -gt 0 ]; then
                 [ "${_sd_hot_cut:-0}" = 1 ] || sd_uf_tick
                 sd_pwr_drop_watch
+                sd_ovp_tick
             fi
         done
     }
@@ -219,7 +220,13 @@ sd_daemon() {
         _sd_chg=0
         sd_batt_status_v
         case "$_sd_rv" in Charging|Full) _sd_chg=1 ;; esac
+        sd_batt_temp_v
+        case "$_sd_rv" in
+            ''|*[!0-9-]*) _sd_temp_fail=$((_sd_temp_fail + 1)) ;;
+            *)            _sd_temp_fail=0 ;;
+        esac
 
+        sd_ovp_tick
         if sd_hot_cutoff_chk; then
             sd_cool_tick
             sd_pwr_drop_watch
@@ -360,10 +367,13 @@ fi
 
 sd_dump_env
 
-sd_wait_boot 60 || { sd_warn boot "boot_completed 未在 60s 内就绪，退出"; exit 0; }
-[ "$(getprop sys.boot_completed)" = "1" ] || exit 0
-
-printf '0\n' 2>/dev/null >"$SD_DATA/boot.count"
+# 60 秒拿不到 boot_completed 就继续，不退出：慢开机机型会跳过守护导致限流，
+# 守护内部会再等一轮；未就绪时不写 boot.count=0。
+if sd_wait_boot 60; then
+    printf '0\n' 2>/dev/null >"$SD_DATA/boot.count"
+else
+    sd_warn boot "boot_completed 未在 60s 内就绪，继续启动（守护内会再等一轮）"
+fi
 printf '%s\n' "$MODDIR" 2>/dev/null >"$SD_DATA/moddir"
 
 if [ "$_pfs_state" = safe ]; then
