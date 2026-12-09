@@ -122,6 +122,62 @@ sh -c '
 chk "OVP 撤票后 force_active=0" "$(tr -d ' \r\n' <"$ROOT/vot/UFCS_CURR/force_active")" "0"
 chk "OVP 撤票并锁存后 ufcs.lease 未重夺" "$([ -f "$BASE/data/run/ufcs.lease" ] && echo yes || echo no)" "no"
 
+echo "[11] v3.1.29：ovp.hold 非空 uptime 时间戳 + 触发释放亮屏 FCC + 锁存阻断 sd_scr_tick"
+setup
+SD_UPTIME=12345 mv_ 4610000
+SD_UPTIME=12345 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
+SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_VOTABLE=$ROOT/vot SD_MMS=$ROOT/mms MODDIR=$MOD \
+sh -c '. "$MODDIR/lib/qc.sh"; sd_state_load; _sd_st_loaded=1; sd_ovp_tick' 2>/dev/null
+chk "ovp.hold 首字段记录非空 uptime 时间戳" "$(cut -d'|' -f1 "$BASE/data/run/ovp.hold" 2>/dev/null)" "12345"
+
+setup
+printf '1\n'    >"$ROOT/oplus/battery/ignore_screen_state"
+printf '3000\n' >"$BASE/data/run/fcc.norm"
+printf '1500\n' >"$ROOT/oplus/battery/bcc_current"
+printf '%s|0\n' "$ROOT/oplus/battery/ignore_screen_state" >"$BASE/data/run/scr.orig"
+printf 'kernel\n' >"$BASE/data/run/scr.way"
+printf '4610000\n' >"$ROOT/ps/battery/voltage_now"
+SD_UPTIME=20000 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
+SD_CURR_NODES=$ROOT/oplus/battery/bcc_current SD_BL=$ROOT/bl SD_FB=$ROOT/none \
+SD_VOTABLE=$ROOT/vot SD_MMS=$ROOT/mms MODDIR=$MOD \
+sh -c '
+    . "$MODDIR/lib/qc.sh"; sd_state_load; _sd_st_loaded=1; _sd_screen_on=1
+    sd_ovp_tick
+    sd_scr_tick
+' 2>/dev/null
+chk "OVP 触发调用 sd_scr_release 还原 ignore_screen_state=0" "$(tr -d ' \r\n' <"$ROOT/oplus/battery/ignore_screen_state")" "0"
+chk "OVP 触发清理 scr.orig" "$([ -f "$BASE/data/run/scr.orig" ] && echo yes || echo no)" "no"
+chk "OVP 锁存期间 sd_scr_tick 不写 FCC（保持 1500）" "$(tr -d ' \r\n' <"$ROOT/oplus/battery/bcc_current")" "1500"
+
+# 拔线解锁后再插电，sd_scr_tick 恢复正常接管
+printf '0\n' >"$ROOT/ps/usb/online"
+run_ovp 1
+printf '1\n' >"$ROOT/ps/usb/online"
+printf '4100000\n' >"$ROOT/ps/battery/voltage_now"
+SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
+SD_CURR_NODES=$ROOT/oplus/battery/bcc_current SD_BL=$ROOT/bl SD_FB=$ROOT/none \
+SD_VOTABLE=$ROOT/vot SD_MMS=$ROOT/mms MODDIR=$MOD \
+sh -c '. "$MODDIR/lib/qc.sh"; sd_state_load; _sd_st_loaded=1; _sd_screen_on=1; sd_scr_tick' 2>/dev/null
+chk "拔线解锁后 sd_scr_tick 恢复顶回 3000" "$(tr -d ' \r\n' <"$ROOT/oplus/battery/bcc_current")" "3000"
+
+# FCC 接管路径（now=3000 > orig=1500）：OVP 触发必须强制回滚至 1500，锁存期不再拉回 3000
+setup
+printf '3000\n' >"$BASE/data/run/fcc.norm"
+printf '3000\n' >"$ROOT/oplus/battery/bcc_current"
+printf '%s|1500\n' "$ROOT/oplus/battery/bcc_current" >"$BASE/data/run/scr.orig"
+printf 'fcc\n' >"$BASE/data/run/scr.way"
+printf '4610000\n' >"$ROOT/ps/battery/voltage_now"
+SD_UPTIME=20100 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
+SD_CURR_NODES=$ROOT/oplus/battery/bcc_current SD_BL=$ROOT/bl SD_FB=$ROOT/none \
+SD_VOTABLE=$ROOT/vot SD_MMS=$ROOT/mms MODDIR=$MOD \
+sh -c '
+    . "$MODDIR/lib/qc.sh"; sd_state_load; _sd_st_loaded=1; _sd_screen_on=1
+    sd_ovp_tick
+    sd_scr_tick
+' 2>/dev/null
+chk "OVP 触发强制回滚 FCC 3000→1500" "$(tr -d ' \r\n' <"$ROOT/oplus/battery/bcc_current")" "1500"
+chk "OVP 回滚 FCC 后清理 scr.orig" "$([ -f "$BASE/data/run/scr.orig" ] && echo yes || echo no)" "no"
+
 rm -rf "$BASE"
 echo
 printf '结果：通过 %s，失败 %s\n' "$PASS" "$FAIL"

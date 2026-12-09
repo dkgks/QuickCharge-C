@@ -280,7 +280,9 @@ sd_dump_env() {
     if sd_pick_sentinel_v; then
         sentinel=$_sd_rv
         stype=$_sd_sent_type
-        sd_sentinel_temp_v "$sentinel" && stemp=$_sd_rv
+        # 哨兵若正好是被伪装的那块电池温区，直接读 temp 拿到的是伪装值；
+        # 走 sd_zone_real_v：伪装中的电池改读电量计，日志才不会把伪装值当成真实温度。
+        sd_zone_real_v "$sentinel" && stemp=$_sd_rv
     fi
 
     _sd_emit I env "device=${dev:-?} rom=${rom:-?} kernel=${kver:-?}"
@@ -972,7 +974,7 @@ sd_launch_alive() {
 }
 
 sd_daemon_launch() {
-    local i=0 round=0 h="" m="${MODDIR:-${SD_MODDIR:-}}"
+    local i=0 round=0 h="" m="${MODDIR:-${SD_MODDIR:-}}" _ss="" _c=""
     [ -n "$m" ] && [ -f "$m/service.sh" ] || return 1
     # 版本换了就地换人：action.sh 的 start/restart 与 boot 段都走这里
     sd_daemon_ver_chk >/dev/null 2>&1
@@ -981,8 +983,15 @@ sd_daemon_launch() {
     sd_stale_clean && sd_info daemon "清理残留锁(旧 pid=${_sd_stale_pid:-?})，重新拉起"
     while [ "$round" -lt 2 ]; do
         rm -f "$SD_RUN/launch.pid" 2>/dev/null
-        if command -v setsid >/dev/null 2>&1; then
-            setsid sh "$m/service.sh" --daemon </dev/null >/dev/null 2>&1 &
+        # WebUI 的 shell PATH 很窄，command -v setsid 可能找不到；退到 nohup 不换进程组，
+        # KSU 退出时容易整组被收。先按绝对路径找 setsid，再回退 command -v。
+        _ss=""
+        for _c in /system/bin/setsid /system/xbin/setsid /usr/bin/setsid /usr/local/bin/setsid; do
+            [ -x "$_c" ] && { _ss=$_c; break; }
+        done
+        [ -n "$_ss" ] || _ss=$(command -v setsid 2>/dev/null)
+        if [ -n "$_ss" ]; then
+            "$_ss" sh "$m/service.sh" --daemon </dev/null >/dev/null 2>&1 &
         else
             nohup sh "$m/service.sh" --daemon </dev/null >/dev/null 2>&1 &
         fi
@@ -1435,7 +1444,8 @@ sd_proto_resolve() {
         esac
     fi
 
-    # 2) 欧加的 charge_technology 是驱动自己维护的档位：1~13 私有，14 起公有。
+    # 2) 欧加的 charge_technology 是驱动自己维护的档位：1~13 私有 VOOC 各代；
+    #    14/15 在 ColorOS 16 / 真我 UI 7 上分别是 SVOOC / UFCS，16+ 才是公有档。
     #    usb/type 在私有协议在线时也可能写 USB_PD（充电器先 PD 握手再切 VOOC），
     #    以前先看 type 串，一个 USB_PD 就把 30W VOOC 判成 PD，永远回不来。
     sd_read1 "$SD_OPLUS_CHG/charge_technology" && tech=$_sd_rv
@@ -1484,13 +1494,19 @@ sd_proto_resolve() {
     # 6) votable 消歧：仅在 MMS/VOOC/显式类型串未命中时，用于区分 tech>=14 下的 UFCS/PPS 与普通 PD
     sd_proto_votable && return 0
 
-    # 7) 到这一步 tech 只剩 ≥14：私有档已退，按公有档记
+    # 7) 到这一步 tech 只剩 14+：14=SVOOC、15=UFCS、16+ 才是公有档
     case "$tech" in
         ''|*[!0-9]*) ;;
+        14) _sd_proto=vooc
+            _sd_proto_why="tech=14"
+            return 0 ;;
+        15) _sd_proto=ufcs
+            _sd_proto_why="tech=15"
+            return 0 ;;
         *)
-            if [ -e "$SD_OPLUS_CHG/charge_technology" ] && [ "$tech" -ge 14 ]; then
+            if [ -e "$SD_OPLUS_CHG/charge_technology" ] && [ "$tech" -ge 16 ]; then
                 _sd_proto=pd
-                _sd_proto_why="tech=$tech（私有档已退）"
+                _sd_proto_why="tech=$tech"
                 return 0
             fi ;;
     esac
@@ -2700,6 +2716,9 @@ sd_verify_json() {
 
 
 sd_xf_hightemp() {
+    local names
+    names=$(grep -o '[A-Za-z_]\{1,\}="true"' "$1" 2>/dev/null | sort -u | sed 's/="true"//' | tr '\n' ' ')
+    [ -n "$names" ] && sd_info override "高温保护翻转: ${names}"
     sed -e 's/\([A-Za-z_]\{1,\}="\)true\("\)/\1false\2/g' -e 's/>true</>false</g' "$1" 2>/dev/null >"$2"
 }
 
@@ -3106,7 +3125,7 @@ sd_nm_mirror() {
 
 
 sd_nm_reload() {
-    local lock="$SD_RUN/nm.lock" lt=0 rc
+    local lock="$SD_RUN/nm.lock" lt=0 rc now
     _sd_nm_ok=0; _sd_nm_bad=0; _sd_nm_why=""
 
     # 先问一句再动手。NoMount 不应答时连 del 都不发 —— 规则活在内核里，
@@ -3118,7 +3137,11 @@ sd_nm_reload() {
     if ! mkdir "$lock" 2>/dev/null; then
         [ -f "$lock/at" ] && read -r lt 2>/dev/null <"$lock/at"
         case "$lt" in ''|*[!0-9]*) lt=0 ;; esac
-        if [ $(( $(qc_up) - lt )) -lt 60 ]; then
+        now=$(qc_up)
+        case "$now" in ''|*[!0-9]*) now=0 ;; esac
+        # now < lt 是上一次开机留下的锁（uptime 归零），直接作废
+        [ "$now" -lt "$lt" ] && lt=0
+        if [ $((now - lt)) -lt 60 ]; then
             _sd_nm_why="另一处正在注入，本轮跳过"; return 1
         fi
         rm -rf "$lock" 2>/dev/null
@@ -3210,8 +3233,11 @@ sd_nm_adopt() {
 sd_ovr_rebuild_guard() {
     local now last=0
     now=${SD_MW_UP:-$(qc_up)}
+    case "$now" in ''|*[!0-9]*) now=0 ;; esac
     [ -f "$SD_RUN/ovr.try" ] && read -r last 2>/dev/null <"$SD_RUN/ovr.try"
     case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    # 上一次开机的 uptime 时间戳不能挡住这次开机
+    [ "$now" -lt "$last" ] && last=0
     [ $((now - last)) -lt 20 ] && return 1
     printf '%s\n' "$now" >"$SD_RUN/ovr.try" 2>/dev/null
     return 0
@@ -3332,17 +3358,38 @@ sd_mount_overrides() {
     sd_info mount "配置覆盖已挂载，累计 $n/$total 条"
 }
 
+# mountinfo 的 root（第 4 列）是源文件在所在文件系统内的路径，不含挂载点。
+# /data 是独立分区时，/data/adb/modules/quickcharge/x 的 root 是 /adb/modules/quickcharge/x；
+# 完整路径与去掉 /data 的内核形态都要认。
+_sd_root_pfx() {
+    local d
+    for d in "${MODDIR:-}" "${SD_BACKUP:-}" "${SD_OVERRIDES:-}"; do
+        d="${d%/}"
+        [ -n "$d" ] || continue
+        printf '%s/\n' "$d"
+        case "$d" in
+            /data/*) printf '/%s/\n' "${d#/data/}" ;;
+        esac
+    done
+}
+
 # 挂载源（mountinfo 的 root 字段）落在覆盖层目录下，才算「覆盖层真的挂上了」。
 # 不再靠比较文件内容判断存活，避免无差异覆盖层把未挂载藏成「一切正常」。
 sd_mounts_root_ok() {
-    local mi="${SD_MOUNTINFO:-/proc/self/mountinfo}"
+    local mi="${SD_MOUNTINFO:-/proc/self/mountinfo}" d pfx
     [ -d "$SD_OVERRIDES" ] || return 1
     [ -r "$mi" ] || return 1
-    awk -v b="$SD_OVERRIDES/" '
+    d="${SD_OVERRIDES%/}"
+    pfx="$d/"
+    case "$d" in /data/*) pfx="$pfx|/${d#/data/}/" ;; esac
+    awk -v P="$pfx" '
+        BEGIN { n = split(P, a, "|") }
         {
             i = 0
             for (k = 1; k <= NF; k++) if ($k == "-") { i = k; break }
-            if (i > 0 && index($4, b) == 1) { f = 1; exit }
+            if (i == 0 || $4 == "") next
+            for (j = 1; j <= n; j++)
+                if (a[j] != "" && index($4, a[j]) == 1) { f = 1; exit }
         }
         END { exit (f ? 0 : 1) }
     ' "$mi" 2>/dev/null
@@ -3432,6 +3479,12 @@ sd_mount_watch() {
     case "$n" in ''|*[!0-9]*) n=0 ;; esac
 
     now=${SD_MW_UP:-$(qc_up)}
+    case "$now" in ''|*[!0-9]*) now=0 ;; esac
+    # now < last 说明是上一次开机记的（uptime 归零），计数作废重来
+    if [ "$now" -lt "$last" ]; then
+        rm -f "$SD_RUN/mw.state" 2>/dev/null
+        last=0; n=0
+    fi
     case "$n" in
         0) gap=60 ;;
         1) gap=180 ;;
@@ -3473,29 +3526,51 @@ sd_mount_watch() {
 # bind mount 就一直挂着；源被删后它变成 stat 不到的断链挂载点，umount 按路径
 # 也认不出来，只能按 root 字段匹配。
 sd_umount_module_mounts() {
-    [ -r /proc/self/mountinfo ] || return 0
-    awk '
+    local mi="${SD_MOUNTINFO:-/proc/self/mountinfo}" pfx
+    [ -r "$mi" ] || return 0
+    pfx=$(_sd_root_pfx | tr '\n' '|')
+    [ -n "$pfx" ] || return 0
+    awk -v P="$pfx" '
+        BEGIN { n = split(P, a, "|") }
         {
             i = 0
             for (k = 1; k <= NF; k++) if ($k == "-") { i = k; break }
-            if (i > 0 && $5 != "" && $4 != "") print $5 "\t" $4
+            if (i == 0 || $5 == "" || $4 == "") next
+            for (j = 1; j <= n; j++)
+                if (a[j] != "" && index($4, a[j]) == 1) { print $5; break }
         }
-    ' /proc/self/mountinfo 2>/dev/null |
-    while IFS="$(printf '\t')" read -r _mp _root; do
-        case "$_root" in
-            "${MODDIR:-/nonexistent}"/*|"${SD_BACKUP:-/nonexistent}"/*)
-                umount "$_mp" 2>/dev/null || umount -l "$_mp" 2>/dev/null
-                ;;
-        esac
+    ' "$mi" 2>/dev/null |
+    while IFS= read -r _mp; do
+        umount "$_mp" 2>/dev/null || umount -l "$_mp" 2>/dev/null
     done
     return 0
 }
 
+# 本模块自己建立的挂载点（mountinfo 第 4 列命中本模块路径或其去 /data 前缀形态）。
+_sd_mnt_ours_list() {
+    local mi="${SD_MOUNTINFO:-/proc/self/mountinfo}" pfx
+    [ -r "$mi" ] || return 0
+    pfx=$(_sd_root_pfx | tr '\n' '|')
+    [ -n "$pfx" ] || return 0
+    awk -v P="$pfx" '
+        BEGIN { n = split(P, a, "|") }
+        {
+            i = 0
+            for (k = 1; k <= NF; k++) if ($k == "-") { i = k; break }
+            if (i == 0 || $4 == "" || $5 == "") next
+            for (j = 1; j <= n; j++)
+                if (a[j] != "" && index($4, a[j]) == 1) { print $5; break }
+        }
+    ' "$mi" 2>/dev/null
+}
+
 
 sd_umount_overrides() {
-    local p left n mp purge="${1:-}"
+    local p left n mp purge="${1:-}" ours pm="${SD_PROC_MOUNTS:-/proc/mounts}"
+    # 先记下属于本模块的挂载点，再执行按源卸载——否则 sd_umount_module_mounts 跑完后列表必空
+    ours=$(_sd_mnt_ours_list)
     sd_umount_module_mounts
-    mp=$(awk '{print $2}' /proc/mounts 2>/dev/null)
+    mp=$(awk '{print $2}' "$pm" 2>/dev/null)
     {
         [ -f "$SD_MOUNTS" ] && sort -u "$SD_MOUNTS" 2>/dev/null
         if [ -d "$SD_OVERRIDES" ]; then
@@ -3508,16 +3583,23 @@ sd_umount_overrides() {
     } | sort -u | while IFS= read -r p; do
         [ -n "$p" ] || continue
         [ -f "$p" ] || continue
-        umount "$p" 2>/dev/null || umount -l "$p" 2>/dev/null
+        # 来源不是本模块就跳过，避免误卸其它模块对同一配置的 bind mount
+        if [ -n "$ours" ] && printf '%s\n' "$ours" | grep -qxF "$p"; then
+            umount "$p" 2>/dev/null || umount -l "$p" 2>/dev/null
+        else
+            sd_dbg mount "按路径跳过非本模块挂载: $p"
+        fi
     done
 
     left=""
     if [ -d "$SD_OVERRIDES" ]; then
-        mp=$(awk '{print $2}' /proc/mounts 2>/dev/null)
+        mp=$(awk '{print $2}' "$pm" 2>/dev/null)
         left=$( cd "$SD_OVERRIDES" 2>/dev/null || exit 0
                 find . -type f 2>/dev/null | while IFS= read -r rel; do
                     dst="/${rel#./}"
-                    printf '%s\n' "$mp" | grep -qxF "$dst" && printf '%s\n' "$dst"
+                    if [ -n "$ours" ] && printf '%s\n' "$ours" | grep -qxF "$dst"; then
+                        printf '%s\n' "$mp" | grep -qxF "$dst" && printf '%s\n' "$dst"
+                    fi
                 done )
     fi
     if [ -n "$left" ]; then
@@ -3711,7 +3793,7 @@ sd_scr_fcc_node() {
     _sd_curr_prepare
     local n pref
     for pref in constant_charge_current_max battery/current_max chg_current_max \
-                bcc_current bcc_max normal_current_now charge_control_limit; do
+                bcc_current bcc_max charge_control_limit normal_current_now; do
         for n in $_sd_curr_nodes; do
             case "$n" in
                 *"$pref"*)
@@ -3858,23 +3940,25 @@ sd_scr_active() { [ "$_sd_scr_on" = 1 ] || [ -f "$SD_SCR_ORIG" ]; }
 # 退出（拔线/关模式）时按原值还原。息屏时 FCC 路径根本不写，
 # 内核参数路径才在这里还原，避免把「永远忽略屏幕」留到下次。
 sd_scr_release() {
-    local p v now
+    local force="${1:-}" p v now
     if [ -f "$SD_SCR_ORIG" ]; then
         while IFS='|' read -r p v; do
             [ -n "$p" ] && [ -e "$p" ] || continue
-            # 电流类节点：驱动已经放宽（息屏边界/温控回收）就别用旧值压回去。
-            # 只对 mA/uA 量级生效，开关型参数（ignore_screen_state 的 0/1）照常还原。
-            now=""
-            case "$v" in
-                ''|*[!0-9]*) ;;
-                *) if [ "$v" -ge 100 ]; then
-                       sd_read1 "$p" && now=$_sd_rv
-                       case "$now" in
-                           ''|*[!0-9]*) ;;
-                           *) [ "$now" -gt "$v" ] && continue ;;
-                       esac
-                   fi ;;
-            esac
+            # 电流类节点：普通退出时驱动若已放宽（息屏边界/温控回收）就别用旧值压回去；
+            # 电压红线等紧急释放（force）必须无条件还原原值，避免高 FCC 残留。
+            if [ "$force" != force ]; then
+                now=""
+                case "$v" in
+                    ''|*[!0-9]*) ;;
+                    *) if [ "$v" -ge 100 ]; then
+                           sd_read1 "$p" && now=$_sd_rv
+                           case "$now" in
+                               ''|*[!0-9]*) ;;
+                               *) [ "$now" -gt "$v" ] && continue ;;
+                           esac
+                       fi ;;
+                esac
+            fi
             printf '%s\n' "$v" >"$p" 2>/dev/null
         done <"$SD_SCR_ORIG"
         rm -f "$SD_SCR_ORIG" 2>/dev/null
@@ -3913,6 +3997,13 @@ sd_scr_tick() {
             _sd_scr_log=""
             sd_info charge "亮屏快充：已退出，屏幕状态恢复"
         fi
+        return 0
+    fi
+
+    # 电压红线锁存期间不碰 FCC：红线触发后交还原厂，直到拔线解锁。
+    if [ -f "$SD_RUN/ovp.hold" ]; then
+        if sd_scr_active; then sd_scr_release force; fi
+        _sd_scr_log=""
         return 0
     fi
 
@@ -4129,7 +4220,7 @@ sd_cool_node() {
 }
 
 sd_pwr_cause() {
-    local cool="${1:-}" mode
+    local cool="${1:-}" mode ma
     _sd_pwr_cause=""
     mode=$(sd_state_get temp_mode off)
     case "$mode" in off|'') _sd_pwr_cause=spoof_off; return 0 ;; esac
@@ -4147,9 +4238,18 @@ sd_pwr_cause() {
     sd_shell_state_get >/dev/null 2>&1
     if [ "${_sd_sh_st_ok:-0}" != 1 ]; then
         _sd_pwr_cause=spoof_failed
-    else
-        _sd_pwr_cause=thermal
+        return 0
     fi
+    # 壳温已压住但电池电流仍 >2.5A：本机 cool_down 语义非限流档（如 OPD2413 负相关），标 odd 不介入
+    if sd_chg_current_v; then
+        ma=${_sd_rv#-}
+        case "$ma" in ''|*[!0-9]*) ma=0 ;; esac
+        if [ "$ma" -gt 2500000 ]; then
+            _sd_pwr_cause=odd
+            return 0
+        fi
+    fi
+    _sd_pwr_cause=thermal
     return 0
 }
 
@@ -4205,6 +4305,8 @@ sd_cool_tick() {
                 sd_warn charge "壳温没压住，降流是它触发的：target=$(sd_state_get shell_temp 30)℃ 实测=${_sd_sh_st_max:-?}℃ reason=${_sd_sh_st_why:-?}" ;;
             low_power)
                 sd_warn charge "cool_down=1 = ColorOS 的「仅 10W 充电」开关被打开，与温度无关；关掉它才会恢复" ;;
+            odd)
+                sd_info charge "cool_down=${cur} 但电池电流仍很大，未见限流；本机该节点语义与预期不同，不介入" ;;
             thermal)
                 sd_info charge "壳温已压住但仍被降流（多为电芯 NTC 或系统阶段策略：batt=${_sd_batt_sp_real:-?}℃）" ;;
         esac
@@ -4717,7 +4819,29 @@ sd_uf_line() {
 #     三秒后 18W 掉到 9.7W；3.1.13 起 sd_cool_tick 只读，一个字节都不写。
 SD_UNLOCK_ORIG="$SD_RUN/unlock.orig"
 _sd_unlock_log=""
-_sd_unlock_at=0
+_sd_unlock_at=-1
+_sd_unlock_p_at=-1
+_sd_unlock_p_w=0
+
+# 电池侧整包功率（整数 W，32 位 mksh 安全，兼容 2S 折算）
+_sd_batt_pwr_w_v() {
+    local vbat="" ibat="" ibat_ma=0 vpack_mv=0 cells=1
+    sd_ps_attr_v voltage_now && vbat=$_sd_rv
+    sd_chg_current_v && ibat=$_sd_rv
+    [ -n "$vbat" ] && [ -n "$ibat" ] || return 1
+    sd_uv_norm "$vbat" && vbat=$_sd_rv
+    case "$vbat" in ''|*[!0-9]*) return 1 ;; esac
+    case "${ibat#-}" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$ibat" -lt 0 ] && ibat=$((-ibat))
+    ibat_ma=$((ibat / 1000))
+    vpack_mv=$((vbat / 1000))
+    sd_cells_resolve && cells=$_sd_rv
+    sd_volt_pack "$vpack_mv" "$cells"
+    vpack_mv=$_sd_rv
+    case "$vpack_mv" in ''|*[!0-9]*) return 1 ;; esac
+    _sd_rv=$(( (ibat_ma * vpack_mv) / 1000000 ))
+    return 0
+}
 
 sd_unlock_list() {
     printf '%s\n' \
@@ -4730,6 +4854,8 @@ sd_unlock_list() {
 
 sd_unlock_restore() {
     local p v n=0
+    _sd_unlock_p_at=-1
+    _sd_unlock_p_w=0
     [ -f "$SD_UNLOCK_ORIG" ] || return 0
     while IFS='|' read -r p v; do
         [ -n "$p" ] && [ -e "$p" ] || continue
@@ -4743,14 +4869,22 @@ sd_unlock_restore() {
 
 
 sd_unlock_tick() {
-    local on p cur n=0 now
+    local on p cur pwr n=0 now
     on=$(sd_state_get chg_unlock 0)
     if [ "$on" != 1 ]; then
         sd_unlock_restore
         return 0
     fi
 
+    # 只在充电时动这些节点：未插电时写 0 无意义，还可能影响下次插电握手
+    sd_batt_status_v
+    case "$_sd_rv" in
+        Charging|Full) ;;
+        *) _sd_unlock_p_at=-1; _sd_unlock_p_w=0; return 0 ;;
+    esac
+
     # 不看温度：开着就一直压 0，HAL 写回来也再压。
+    mkdir -p "$SD_RUN" 2>/dev/null
     for p in $(sd_unlock_list); do
         [ -e "$p" ] && [ -w "$p" ] || continue
         sd_read1 "$p" || continue
@@ -4759,7 +4893,13 @@ sd_unlock_tick() {
         grep -qxF "$p|$cur" "$SD_UNLOCK_ORIG" 2>/dev/null ||
             printf '%s|%s\n' "$p" "$cur" >>"$SD_UNLOCK_ORIG"
         if printf '0\n' >"$p" 2>/dev/null; then
-            n=$((n + 1))
+            # 回读校验：只读节点会静默吞掉写入，不回读会把「没写进去」算成成功
+            if sd_read1 "$p" && [ "$_sd_rv" = 0 ]; then
+                n=$((n + 1))
+            elif [ "$_sd_unlock_log" != nowrite ]; then
+                sd_warn charge "阶梯解锁：${p#$SD_PS/} 写不进 0（节点只读或值被拒）"
+                _sd_unlock_log=nowrite
+            fi
         elif [ "$_sd_unlock_log" != fail ]; then
             sd_warn charge "阶梯解锁失败：${p#$SD_PS/} 写不进去"
             _sd_unlock_log=fail
@@ -4767,10 +4907,34 @@ sd_unlock_tick() {
     done
 
     # HAL 可能过一轮又写回去，这里会再压 0；日志按分钟节流，免得刷屏。
-    _sd_now; now=$_sd_rv
-    if [ "$n" -gt 0 ] && [ $((now - _sd_unlock_at)) -ge 60 ]; then
+    now=$(qc_up)
+    case "$now" in ''|*[!0-9]*) now=0 ;; esac
+    if [ "$n" -gt 0 ] && { [ "$_sd_unlock_at" -lt 0 ] || [ "$now" -lt "$_sd_unlock_at" ] || [ $((now - _sd_unlock_at)) -ge 60 ]; }; then
         sd_info charge "阶梯解锁：$n 个节点写 0（原值备份在 run/unlock.orig）"
         _sd_unlock_at=$now
+    fi
+
+    # 写入后 20 秒观测一次电池侧功率：只记日志、不回退开关
+    if [ "$n" -gt 0 ] && [ "${_sd_unlock_p_at:--1}" -lt 0 ]; then
+        _sd_unlock_p_at=$now
+        _sd_unlock_p_w=0
+        _sd_batt_pwr_w_v && _sd_unlock_p_w=$_sd_rv
+    elif [ "${_sd_unlock_p_at:--1}" -ge 0 ]; then
+        if [ "$now" -lt "$_sd_unlock_p_at" ]; then
+            _sd_unlock_p_at=-1
+            _sd_unlock_p_w=0
+        elif [ $((now - _sd_unlock_p_at)) -ge 20 ]; then
+            pwr=0; _sd_batt_pwr_w_v && pwr=$_sd_rv
+            if [ "${_sd_unlock_p_w:-0}" -ge 5 ]; then
+                if [ "$pwr" -lt $((_sd_unlock_p_w + 1)) ]; then
+                    sd_warn charge "阶梯解锁：写 0 后功率没变化（${_sd_unlock_p_w}W→${pwr}W），本机限流可能不在这些节点上"
+                else
+                    sd_info charge "阶梯解锁生效：${_sd_unlock_p_w}W→${pwr}W"
+                fi
+            fi
+            _sd_unlock_p_at=-1
+            _sd_unlock_p_w=0
+        fi
     fi
     return 0
 }
@@ -4829,9 +4993,12 @@ _sd_cur_ua_lock() {
     return 0
 }
 
+_sd_cur_chg_t0=""
+
 # 小/中等读数（≤50000）按 mA 认需旁证（bcc_current 同量级或 电量<85% 充电中），防满电涓流 µA 误放大。
+# 守护进程内（_sd_in_daemon=1）要求充电状态持续 3 秒才采信电量旁证，避免刚插电窗口 µA 小读数误锁 mA。
 _sd_cur_small_charging_ma() {
-    local a="$1" bcc cap
+    local a="$1" bcc cap now
     [ "${_sd_cur_lock:-}" = ma ] && return 0
     if sd_read1 "$SD_OPLUS_CHG/bcc_current" 2>/dev/null; then
         bcc=${_sd_rv#-}
@@ -4847,7 +5014,19 @@ _sd_cur_small_charging_ma() {
     if sd_ps_attr_v capacity; then
         cap=$_sd_rv
         case "$cap" in ''|*[!0-9]*) return 1 ;; esac
-        [ "$cap" -lt 85 ] && { _sd_cur_lock=ma; return 0; }
+        [ "$cap" -lt 85 ] || return 1
+        if [ "${_sd_in_daemon:-0}" = 1 ]; then
+            now=$(qc_up)
+            case "$now" in ''|*[!0-9]*) now=0 ;; esac
+            if [ -z "${_sd_cur_chg_t0:-}" ] || [ "$now" -lt "${_sd_cur_chg_t0:-0}" ] || [ $((now - ${_sd_cur_chg_t0:-0})) -gt 30 ]; then
+                _sd_cur_chg_t0=$now
+                return 1
+            fi
+            [ $((now - ${_sd_cur_chg_t0:-0})) -ge 3 ] && { _sd_cur_lock=ma; return 0; }
+            return 1
+        fi
+        _sd_cur_lock=ma
+        return 0
     fi
     return 1
 }
@@ -4877,7 +5056,8 @@ sd_i_norm() {
                 sd_batt_status_v
                 case "$_sd_rv" in
                     Charging) _sd_cur_small_charging_ma "$a" && _sd_rv=$((v * 1000)) || _sd_rv=$v ;;
-                    *) _sd_rv=$v ;;
+                    # 拔线/停充：清掉持续充电起点，下次插电重新计时
+                    *) _sd_cur_chg_t0=""; _sd_rv=$v ;;
                 esac
             fi ;;
         *) _sd_rv=$v ;;
@@ -5372,10 +5552,12 @@ sd_ovp_mv() {
 _sd_ovp_fire() {
     local mv="$1" kind="$2" warn="$3" why
     [ "$kind" = hard ] && why="硬线 ${SD_OVP_HARD}mV 单拍" || why="连两拍超 ${warn}mV"
-    printf '%s|%s|%s\n' "$(_sd_now)" "$mv" "$kind" >"$SD_OVP_HOLD" 2>/dev/null
+    mkdir -p "$SD_RUN" 2>/dev/null
+    printf '%s|%s|%s\n' "$(qc_up)" "$mv" "$kind" >"$SD_OVP_HOLD" 2>/dev/null
     _sd_ovp_n=0
     sd_uf_release "电压红线 ${mv}mV"
-    sd_warn charge "电压红线：${mv}mV 触发（$why），已撤票交还原厂，锁存到拔线"
+    sd_scr_release force
+    sd_warn charge "电压红线：${mv}mV 触发（$why），已撤票并还原 FCC，锁存到拔线"
     return 0
 }
 

@@ -51,7 +51,15 @@ printf '13\n' >"$BASE/chg/charge_technology"
 chk "MMS 全离线退回 tech" "$(run 'sd_proto_resolve; printf %s "$_sd_proto"')" "vooc"
 setup
 printf '14\n' >"$BASE/chg/charge_technology"
-chk "tech=14 残留 force_val(active=0) 不误判 ufcs" "$(run 'sd_proto_resolve; printf %s "$_sd_proto"')" "pd"
+chk "tech=14 残留 force_val(active=0) 判 SVOOC(vooc)" "$(run 'sd_proto_resolve; printf %s "$_sd_proto"')" "vooc"
+setup
+printf '15\n' >"$BASE/chg/charge_technology"
+rm -rf "$BASE/vot/UFCS_CURR" "$BASE/vot/PPS_CURR"
+chk "tech=15 判 ufcs" "$(run 'sd_proto_resolve; printf %s "$_sd_proto"')" "ufcs"
+setup
+printf '16\n' >"$BASE/chg/charge_technology"
+rm -rf "$BASE/vot/UFCS_CURR" "$BASE/vot/PPS_CURR"
+chk "tech=16 判 pd" "$(run 'sd_proto_resolve; printf %s "$_sd_proto"')" "pd"
 setup
 printf '14\n' >"$BASE/chg/charge_technology"
 printf '1500\n' >"$BASE/vot/UFCS_CURR/val"
@@ -70,7 +78,7 @@ printf '14\n' >"$BASE/chg/charge_technology"
 printf '1\n' >"$BASE/vot/UFCS_CURR/force_active"
 chk "未自持租约时 force_active=1 判 ufcs" "$(run 'sd_proto_resolve; printf %s "$_sd_proto"')" "ufcs"
 chk "自持租约且无 val 不自锁死在 ufcs" "$(run 'mkdir -p "$SD_RUN"; printf "ufcs 1500 ma\n" >"$SD_RUN/ufcs.lease"
-        sd_proto_resolve; printf %s "$_sd_proto"')" "pd"
+        sd_proto_resolve; printf %s "$_sd_proto"')" "vooc"
 
 echo "[2] 缓存失效：协议变了要能重判"
 setup; mms_on ufcs

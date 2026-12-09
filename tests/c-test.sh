@@ -776,6 +776,7 @@ run sensor >/dev/null
 has "cool=1 归因 low_power" "cool=1 cause=low_power " "$BASE/data/log.txt"
 has "low_power 立即告警" "仅 10W 充电" "$BASE/data/log.txt"
 
+printf -- '-1500000\n' >"$ROOT/sys/class/power_supply/battery/current_now"
 printf '3\n' >"$ROOT/sys/class/oplus_chg/battery/cool_down"
 run sensor >/dev/null
 has "shell 压住时 cool=3 归因 thermal" "cool=3 cause=thermal " "$BASE/data/log.txt"
@@ -1102,6 +1103,7 @@ daemon_start
 sleep 4
 chk "unknown 测试前置接管 force_active=1" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "1"
 printf '0\n'       >"$ROOT/sys/class/oplus_mms/ufcs/data"
+printf '0\n'       >"$ROOT/sys/class/oplus_chg/battery/charge_technology"
 printf 'Unknown\n' >"$ROOT/sys/class/power_supply/usb/type"
 sleep 2
 [ -f "$BASE/data/run/ufcs.lease" ] && ok "unknown 短暂抖动保持租约" || bad "unknown 首拍即误交还"
@@ -1315,6 +1317,127 @@ sleep 3
 set -- $(cat "$BASE/data/run/sensor" 2>/dev/null)
 chk "C: 删 state.conf 后 conf_load 恢复默认 mode=off" "${6:-}" "off"
 daemon_stop
+
+echo "[34] v3.1.29 C 侧对等回归：OVP 释放/阻断 FCC / tech 14-15-16 / unlock 回读与 20s 观测 / odd 归因 / normal_current_now 沉底"
+# 34a. OVP 触发调用 scr_release 且锁存期间 scr_tick 不再写回 FCC
+setup
+rm -rf "$ROOT/sys/module/oplus_chg"
+state static 30
+FCC="$ROOT/sys/class/power_supply/battery/constant_charge_current_max"
+printf '1\n'       >"$ROOT/sys/class/power_supply/usb/online"
+printf '4200000\n' >"$ROOT/sys/class/power_supply/battery/voltage_now"
+screen_off
+run sensor >/dev/null
+chk "C: OVP 联动前置息屏学到 3A 基准" "$(val "$BASE/data/run/fcc.norm")" "3000"
+printf '2000000\n' >"$FCC"
+screen_on
+daemon_start
+sleep 4
+chk "C: OVP 前亮屏快充顶回 3A" "$(val "$FCC")" "3000000"
+[ -f "$BASE/data/run/scr.orig" ] && ok "C: OVP 前存在 scr.orig" || bad "C: OVP 前缺少 scr.orig"
+printf '4620000\n' >"$ROOT/sys/class/power_supply/battery/voltage_now"
+sleep 4
+[ -f "$BASE/data/run/ovp.hold" ] && ok "C: 4620mV 触发 ovp.hold" || bad "C: 4620mV 未触发 ovp.hold"
+chk "C: ovp_fire 联动 scr_release 还原 FCC=2A" "$(val "$FCC")" "2000000"
+[ ! -f "$BASE/data/run/scr.orig" ] && ok "C: ovp_fire 清理 scr.orig" || bad "C: ovp_fire 未清理 scr.orig"
+sleep 6
+chk "C: ovp.hold 锁存期间 scr_tick 不再重推 FCC" "$(val "$FCC")" "2000000"
+daemon_stop
+
+# 34b. charge_technology 映射：14->vooc(不接管), 15->ufcs(接管), 16->pd(不接管/交还)
+setup
+state charge 30
+rm -rf "$ROOT/sys/class/oplus_mms"
+mkdir -p "$ROOT/proc/oplus-votable/UFCS_CURR"
+printf '1500000\n' >"$ROOT/proc/oplus-votable/UFCS_CURR/force_val"
+printf '0\n'       >"$ROOT/proc/oplus-votable/UFCS_CURR/force_active"
+printf '8850000\n' >"$ROOT/sys/class/power_supply/usb/voltage_now"
+printf '7600000\n' >"$ROOT/sys/class/power_supply/battery/voltage_now"
+printf 'USB_DCP\n' >"$ROOT/sys/class/power_supply/usb/type"
+printf '14\n'      >"$ROOT/sys/class/oplus_chg/battery/charge_technology"
+screen_on
+daemon_start
+sleep 4
+chk "C: tech=14(SVOOC) 不接管 UFCS force_active=0" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "0"
+[ ! -f "$BASE/data/run/ufcs.lease" ] && ok "C: tech=14 无 ufcs.lease" || bad "C: tech=14 误写 ufcs.lease"
+printf '15\n' >"$ROOT/sys/class/oplus_chg/battery/charge_technology"
+sleep 4
+chk "C: tech=15(UFCS) 自动接管 force_active=1" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "1"
+[ -f "$BASE/data/run/ufcs.lease" ] && ok "C: tech=15 落盘 ufcs.lease" || bad "C: tech=15 未落盘 ufcs.lease"
+printf '16\n' >"$ROOT/sys/class/oplus_chg/battery/charge_technology"
+sleep 4
+chk "C: tech=16(PD) 立即交还 force_active=0" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "0"
+[ ! -f "$BASE/data/run/ufcs.lease" ] && ok "C: tech=16 清理 ufcs.lease" || bad "C: tech=16 未清理 ufcs.lease"
+has "C: tech=16 交还日志记录 PD(tech=16)" "协议转为 PD(tech=16)" "$BASE/data/log.txt"
+printf '15\n' >"$ROOT/sys/class/oplus_chg/battery/charge_technology"
+sleep 4
+chk "C: 切回 tech=15 重新接管 force_active=1" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "1"
+printf '14\n' >"$ROOT/sys/class/oplus_chg/battery/charge_technology"
+sleep 4
+chk "C: 切回 tech=14(SVOOC) 立即交还 force_active=0" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "0"
+has "C: tech=14 交还日志记录 VOOC(tech=14)" "协议转为 VOOC(tech=14)" "$BASE/data/log.txt"
+daemon_stop
+
+# 34c. unlock_tick：未充电跳过、充电写 0 + 回读校验 + 20s 单调 uptime 功率观测
+setup
+state charge 30
+printf 'chg_unlock=1\n' >>"$BASE/data/state.conf"
+printf 'Discharging\n'  >"$ROOT/sys/class/power_supply/battery/status"
+printf '1\n'            >"$ROOT/sys/class/power_supply/battery/thermal_charging"
+screen_on
+daemon_start
+sleep 4
+chk "C: Discharging 时 unlock_tick 跳过不写 0" "$(val "$ROOT/sys/class/power_supply/battery/thermal_charging")" "1"
+daemon_stop
+
+setup
+state charge 30
+printf 'chg_unlock=1\n'  >>"$BASE/data/state.conf"
+printf 'Charging\n'      >"$ROOT/sys/class/power_supply/battery/status"
+printf '1\n'             >"$ROOT/sys/class/power_supply/battery/thermal_charging"
+printf '4219000\n'       >"$ROOT/sys/class/power_supply/battery/voltage_now"
+printf -- '-2000000\n'   >"$ROOT/sys/class/power_supply/battery/current_now"
+printf '1234.56 900.0\n' >"$ROOT/proc/uptime"
+screen_on
+daemon_start
+sleep 4
+chk "C: Charging 时 unlock_tick 写 0 并回读生效" "$(val "$ROOT/sys/class/power_supply/battery/thermal_charging")" "0"
+[ -s "$BASE/data/run/unlock.orig" ] && ok "C: unlock_tick 备份原值到 unlock.orig" || bad "C: 缺少 unlock.orig"
+has "C: unlock_tick 记录写 0 日志" "阶梯解锁：1 个节点写 0" "$BASE/data/log.txt"
+printf '1260.00 900.0\n' >"$ROOT/proc/uptime"
+sleep 6
+has "C: unlock_tick 20s 功率无变化记 W" "写 0 后功率没变化" "$BASE/data/log.txt"
+chk "C: unlock_tick 功率无变化不回退节点" "$(val "$ROOT/sys/class/power_supply/battery/thermal_charging")" "0"
+daemon_stop
+
+# 34d. cool_down 只读 odd 归因（cool_down > 0 且 |ibat| > 2.5A）
+setup
+state static 30
+printf '30000\n'        >"$(z thermal_zone1)/temp"
+printf '10\n'           >"$ROOT/sys/class/oplus_chg/battery/cool_down"
+printf -- '-4000000\n'  >"$ROOT/sys/class/power_supply/battery/current_now"
+screen_on
+run sensor >/dev/null
+chk "C: odd 场景 cool_down 严格只读（保持 10）" "$(val "$ROOT/sys/class/oplus_chg/battery/cool_down")" "10"
+has "C: |ibat|>2.5A 且壳温压住归因 odd" "cool=10 cause=odd " "$BASE/data/log.txt"
+has "C: odd 记录节点语义不符提示" "本机该节点语义与预期不同，不介入" "$BASE/data/log.txt"
+
+# 34e. normal_current_now 沉底于 charge_control_limit 之后
+setup
+rm -rf "$ROOT/sys/module/oplus_chg"
+rm -f "$ROOT/sys/class/power_supply/battery/constant_charge_current_max" \
+      "$ROOT/sys/class/power_supply/battery/current_max" \
+      "$ROOT/sys/class/oplus_chg/battery/bcc_current" \
+      "$ROOT/sys/class/oplus_chg/battery/bcc_max"
+printf '3000000\n' >"$ROOT/sys/class/power_supply/battery/charge_control_limit"
+printf '2800\n'    >"$ROOT/sys/class/oplus_chg/battery/normal_current_now"
+state static 30
+screen_off
+run sensor >/dev/null
+case "$(val "$BASE/data/run/fcc.node")" in
+    *charge_control_limit) ok "C: normal_current_now 沉底，优先选 charge_control_limit" ;;
+    *) bad "C: FCC 节点优先级错：$(val "$BASE/data/run/fcc.node")" ;;
+esac
 
 echo
 echo "结果：通过 $PASS，失败 $FAIL"

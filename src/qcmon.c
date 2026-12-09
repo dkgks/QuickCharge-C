@@ -188,6 +188,8 @@ static void sync_desc(void);
 static void shell_emul_reset(void);
 /* cool_down 记日志要读电池电流，定义在快照段 */
 static long chg_current(void);
+static long uf_now_s(void);
+static long batt_pwr_w(void);
 static void uf_release(const char *reason);
 static void uf_tick(void);
 
@@ -1805,13 +1807,13 @@ static int scr_is_input(const char *p)
 }
 
 /* 优先级：电池侧 FCC → 电池侧 current_max → 欧加 chg_current_max →
- * ColorOS bcc_current / bcc_max / normal_current_now → charge_control_limit。 */
+ * ColorOS bcc_current / bcc_max → charge_control_limit → normal_current_now（偏读数，沉底兜底）。 */
 static int scr_fcc_node(char *out, size_t n)
 {
     curr_prepare();
     const char *pref[] = { "constant_charge_current_max", "battery/current_max",
                            "chg_current_max", "bcc_current", "bcc_max",
-                           "normal_current_now", "charge_control_limit", NULL };
+                           "charge_control_limit", "normal_current_now", NULL };
     for (int p = 0; pref[p]; p++) {
         for (int i = 0; i < g_curr_n; i++) {
             if (!strstr(g_curr_nodes[i], pref[p])) continue;
@@ -1894,11 +1896,12 @@ static int scr_target(int *tgt)
     return *tgt >= 500 ? 0 : 2;
 }
 
-static void scr_release(void)
+static void scr_release_ex(int force)
 {
     /* 退出（拔线/关模式）时按原值还原。
      * 电流类节点先看现状：驱动已经放宽（息屏边界/温控回收）就别拿旧值压回去，
-     * 与 shell 的 sd_scr_release 一致；开关型参数（ignore_screen_state 的 0/1）照常还原。 */
+     * 与 shell 的 sd_scr_release 一致；开关型参数（ignore_screen_state 的 0/1）照常还原。
+     * 电压红线等安全撤手（force != 0）必须强制写回原值，不能跳过自己抬高的 FCC。 */
     FILE *f = fopen(g_scr_orig, "r");
     if (f) {
         char line[400];
@@ -1912,11 +1915,13 @@ static void scr_release(void)
             if (!line[0] || !val[0]) continue;
             if (access(line, F_OK) != 0) continue;
             int orig = atoi(val);
-            if (orig >= 100) {              /* 电流量级才做放宽判断 */
+            if (!force && orig >= 100) {    /* 非强制撤手时，电流量级做放宽判断 */
                 int now = 0;
                 if (read_int(line, &now) == 0 && now > orig) continue;
             }
-            write_str(line, val);
+            char wb[64];
+            snprintf(wb, sizeof wb, "%s\n", val);
+            write_str(line, wb);
         }
         fclose(f);
         unlink(g_scr_orig);
@@ -1925,6 +1930,8 @@ static void scr_release(void)
     g_scr_way_s[0] = 0;
     unlink(g_scr_way);
 }
+
+static void scr_release(void) { scr_release_ex(0); }
 
 static int scr_active(void) { return g_scr_on || access(g_scr_orig, F_OK) == 0; }
 
@@ -2046,6 +2053,14 @@ static void scr_tick(void)
         return;
     }
 
+    /* 电压红线锁存期间不碰 FCC：这时候要的是「撤掉全部干预」，
+     * 否则亮屏快充每一拍都会把刚还原的节点重新顶回去。 */
+    if (access(g_ovp_hold, F_OK) == 0) {
+        if (scr_active()) scr_release_ex(1);
+        logged[0] = 0;
+        return;
+    }
+
     /* UFCS/PPS 接管的是协议侧票；电池侧 FCC 再压一道会把票架空，交给 ufcs */
     if (access(g_uf_lease, F_OK) == 0) {
         if (scr_active()) { scr_release(); logged[0] = 0; }
@@ -2149,8 +2164,11 @@ static const char *pwr_cause(int cool)
     if (cool == 0) return "ok";
     if (cool == 1) return "low_power";
     int sh_ok = 0;
-    if (shell_state_read(&sh_ok, NULL, 0, NULL) == 0 && sh_ok == 1) return "thermal";
-    return "spoof_failed";
+    if (shell_state_read(&sh_ok, NULL, 0, NULL) != 0 || sh_ok != 1) return "spoof_failed";
+    /* 壳温已压住但电池电流仍 >2.5A：本机 cool_down 不是「限流档位」
+     * （如一加 13T OPD2413 实测 cool=10 对应 43W、cool=0 对应 18W），只读记录不介入。 */
+    if (labs(chg_current()) > 2500000L) return "odd";
+    return "thermal";
 }
 
 static int cool_node(char *out, size_t n)
@@ -2242,6 +2260,9 @@ static void cool_tick(void)
     if (cur == 0)
         log_msg("I", "charge", "cool=0 cause=%s shell=%s/%s batt=%s/%s（当前没被降流）",
                 cause, tgt_s, max_s, br_s, bs_s);
+    else if (!strcmp(cause, "odd"))
+        log_msg("I", "charge", "cool=%d cause=%s shell=%s/%s batt=%s/%s（未见限流，本机该节点语义与预期不同，只记录不写入）",
+                cur, cause, tgt_s, max_s, br_s, bs_s);
     else
         log_msg("I", "charge", "cool=%d cause=%s shell=%s/%s batt=%s/%s（亮屏降流档位，只记录不写入）",
                 cur, cause, tgt_s, max_s, br_s, bs_s);
@@ -2252,6 +2273,9 @@ static void cool_tick(void)
                     tgt_s, max_s, why[0] ? why : "-");
         } else if (!strcmp(cause, "low_power")) {
             log_msg("W", "charge", "cool_down=1 = ColorOS 的「仅 10W 充电」开关被打开，与温度无关；关掉它才会恢复");
+        } else if (!strcmp(cause, "odd")) {
+            log_msg("I", "charge", "cool_down=%d 但电池电流仍很大，未见限流；本机该节点语义与预期不同，不介入",
+                    cur);
         } else if (!strcmp(cause, "thermal")) {
             log_msg("I", "charge", "壳温已压住但仍被降流（多为电芯 NTC 或系统阶段策略：batt=%s℃ spoof=%s）",
                     br_s, bs_s);
@@ -2323,8 +2347,26 @@ static void unlock_tick(void)
         "battery/step_charging",
         NULL
     };
+    static int nowrite_logged = 0;
+    static long last = 0;
+    static long p_at = 0, p_w = 0;
 
-    if (g_c.chg_unlock != 1) { unlock_restore(); return; }
+    if (g_c.chg_unlock != 1) {
+        p_at = 0;
+        p_w = 0;
+        nowrite_logged = 0;
+        unlock_restore();
+        return;
+    }
+
+    /* 只在充电时动这些节点：没插电时写 0 没有意义，还可能影响下次插电的握手 */
+    char st[32] = "";
+    batt_status(st, sizeof st);
+    if (strcmp(st, "Charging") && strcmp(st, "Full")) {
+        p_at = 0;
+        p_w = 0;
+        return;
+    }
 
     int n = 0;
     char p[MAXPATH + 64];
@@ -2335,7 +2377,14 @@ static void unlock_tick(void)
         if (read_int(p, &cur) < 0) continue;
         if (cur == 0) continue;
         unlock_note(p, cur);
-        if (write_str(p, "0\n") == 0) n++;
+        if (write_str(p, "0\n") != 0) continue;
+        /* 回读：只读节点会静默吞掉写入，不回读就会把「没写进去」算成成功 */
+        int rb = -1;
+        if (read_int(p, &rb) == 0 && rb == 0) n++;
+        else if (!nowrite_logged) {
+            nowrite_logged = 1;
+            log_msg("W", "charge", "阶梯解锁：%s 写不进 0（节点只读或值被拒）", p);
+        }
     }
     for (int i = 0; oplus[i]; i++) {
         snprintf(p, sizeof p, "%s/%s", g_oplus, oplus[i]);
@@ -2344,15 +2393,43 @@ static void unlock_tick(void)
         if (read_int(p, &cur) < 0) continue;
         if (cur == 0) continue;
         unlock_note(p, cur);
-        if (write_str(p, "0\n") == 0) n++;
+        if (write_str(p, "0\n") != 0) continue;
+        int rb = -1;
+        if (read_int(p, &rb) == 0 && rb == 0) n++;
+        else if (!nowrite_logged) {
+            nowrite_logged = 1;
+            log_msg("W", "charge", "阶梯解锁：%s 写不进 0（节点只读或值被拒）", p);
+        }
     }
 
     /* HAL 可能过一轮又写回去，这里会再压 0；日志按分钟节流 */
-    static long last = 0;
-    long now = (long)time(NULL);
-    if (n > 0 && now - last >= 60) {
+    long up = (long)up_ticks();
+    if (n > 0 && (last == 0 || up < last || up - last >= 60)) {
         log_msg("I", "charge", "阶梯解锁：%d 个节点写 0（原值备份在 run/unlock.orig）", n);
-        last = now;
+        last = up;
+    }
+
+    /* 写入后 20 秒看一次功率（单调 uptime + 64 位 2S 折算）：只记日志、不回退 */
+    if (n > 0 && p_at == 0) {
+        long w = batt_pwr_w();
+        p_at = up > 0 ? up : 1;
+        p_w = w > 0 ? w : 0;
+    } else if (p_at > 0) {
+        if (up < p_at) {
+            p_at = 0;
+            p_w = 0;
+        } else if (up - p_at >= 20) {
+            long w = batt_pwr_w();
+            if (w < 0) w = 0;
+            if (p_w >= 5) {
+                if (w < p_w + 1)
+                    log_msg("W", "charge", "阶梯解锁：写 0 后功率没变化（%ldW→%ldW），本机限流可能不在这些节点上", p_w, w);
+                else
+                    log_msg("I", "charge", "阶梯解锁生效：%ldW→%ldW", p_w, w);
+            }
+            p_at = 0;
+            p_w = 0;
+        }
     }
 }
 
@@ -2506,7 +2583,12 @@ static int cells_resolve(long vbat_uv)
 /* 电池电流，统一 µA：bcc 优先，再回退 current_now / bms / current_avg。
  * bcc 绝对值小于 50mA 视为噪声（有的机型第 9 段不是总电流），继续往下找更大的值。 */
 /* 单位判别与 cur.unit 持久化：
- * >50000 必为 µA 并锁 cur.unit=ua；≤50000 且未锁 ua 时需充电旁证（bcc_current 同量级或 cap<85%）才按 mA 放大。 */
+ * >50000 必为 µA 并锁 cur.unit=ua；≤50000 且未锁 ua 时需充电旁证（bcc_current 同量级或 cap<85%）才按 mA 放大。
+ * 守护长跑模式下，cap<85% 旁证要求 Charging 持续 >=3 秒才锁 mA，避免插电头几秒 µA 小读数误放大 1000 倍。 */
+static int g_daemon_mode = 0;
+static long g_cur_chg_t0 = -1;
+static int g_cur_ma_lock = 0;
+
 static int cur_ua_locked(void)
 {
     char b[16] = "";
@@ -2515,6 +2597,7 @@ static int cur_ua_locked(void)
 
 static void cur_ua_lock(void)
 {
+    g_cur_ma_lock = 0;
     if (!cur_ua_locked() && g_cur_unit[0]) write_str(g_cur_unit, "ua\n");
 }
 
@@ -2523,12 +2606,29 @@ static int cur_small_charging_ma(long abs_v)
     if (abs_v <= 0 || abs_v > 50000) return 0;
     char st[32] = "";
     batt_status(st, sizeof st);
-    if (strcmp(st, "Charging") != 0 && strcmp(st, "Full") != 0) return 0;
+    if (strcmp(st, "Charging") != 0) {
+        g_cur_chg_t0 = -1;
+        if (strcmp(st, "Full") != 0) return 0;
+    }
     long bcc = bcc_current();
     if (bcc < 0) bcc = -bcc;
     if (bcc >= 50) return (abs_v * 3 >= bcc && abs_v <= bcc * 3) ? 1 : 0;
     long cap = -1;
-    if (ps_num("capacity", &cap) == 0 && cap >= 0 && cap < 85) return 1;
+    if (ps_num("capacity", &cap) == 0 && cap >= 0 && cap < 85) {
+        if (!g_daemon_mode) return 1;
+        if (strcmp(st, "Charging") != 0) return 0;
+        long now = uf_now_s();
+        long max_gap = g_c.tick > 25 ? (long)g_c.tick + 5 : 30;
+        if (g_cur_chg_t0 < 0 || now < g_cur_chg_t0 || now - g_cur_chg_t0 > max_gap) {
+            g_cur_chg_t0 = now;
+            return 0;
+        }
+        if (now - g_cur_chg_t0 >= 3) {
+            g_cur_ma_lock = 1;
+            return 1;
+        }
+        return 0;
+    }
     return 0;
 }
 
@@ -2541,7 +2641,7 @@ static long cur_norm_batt(long v)
         return v;
     }
     if (cur_ua_locked()) return v;
-    if (cur_small_charging_ma(a)) {
+    if (g_cur_ma_lock || cur_small_charging_ma(a)) {
         long t = a * 1000;
         if (t >= 100000 && t <= 30000000) return v < 0 ? -t : t;
     }
@@ -3003,6 +3103,21 @@ static int uf_proto(char *out, size_t n)
                 }
             }
         }
+    }
+
+    /* ColorOS 16 / 真我 UI 7 实测：14=SVOOC、15=UFCS、>=16=PD；
+     * 放在显式类型串与安全 votable 票之后，仅在没有更硬证据时按 tech 落判。 */
+    if (tech == 14) {
+        snprintf(g_uf_why, sizeof g_uf_why, "VOOC(tech=14)");
+        return -1;
+    }
+    if (tech == 15) {
+        snprintf(out, n, "ufcs");
+        return 0;
+    }
+    if (tech >= 16) {
+        snprintf(g_uf_why, sizeof g_uf_why, "PD(tech=%ld)", tech);
+        return -1;
     }
 
     snprintf(g_uf_why, sizeof g_uf_why, "%s", all[0] ? all : "unknown");
@@ -3470,6 +3585,18 @@ static long volt_pack(long vbat_mv, int cells)
     return vbat_mv;
 }
 
+static long batt_pwr_w(void)
+{
+    long vbat_raw = -1;
+    if (ps_num("voltage_now", &vbat_raw) < 0 || vbat_raw <= 0) return -1;
+    long vbat_uv = uv_norm(vbat_raw);
+    if (vbat_uv <= 0) return -1;
+    int cells = cells_resolve(vbat_uv);
+    long vpack_mv = volt_pack(vbat_uv / 1000, cells);
+    long ibat_ma = labs(chg_current()) / 1000;
+    return (long)(((long long)ibat_ma * (long long)vpack_mv) / 1000000LL);
+}
+
 static const char *pd_band_str(int b)
 {
     if (b >= 3) return "10V+";
@@ -3642,11 +3769,12 @@ static void ovp_fire(int mv, int hard, int warn)
     write_str(g_ovp_hold, b);
     g_ovp_n = 0;
     uf_release("电压红线");
+    if (scr_active()) scr_release_ex(1);
     if (hard)
-        log_msg("W", "charge", "电压红线：%dmV 触发（硬线 %dmV 单拍），已撤票交还原厂，锁存到拔线",
+        log_msg("W", "charge", "电压红线：%dmV 触发（硬线 %dmV 单拍），已撤票与 FCC 交还原厂，锁存到拔线",
                 mv, OVP_HARD);
     else
-        log_msg("W", "charge", "电压红线：%dmV 触发（连两拍超 %dmV），已撤票交还原厂，锁存到拔线",
+        log_msg("W", "charge", "电压红线：%dmV 触发（连两拍超 %dmV），已撤票与 FCC 交还原厂，锁存到拔线",
                 mv, warn);
 }
 
@@ -4630,6 +4758,7 @@ static int loop_once(int *mode_changed)
     char st[32];
     batt_status(st, sizeof st);
     int charging = !strcmp(st, "Charging") || !strcmp(st, "Full");
+    if (strcmp(st, "Charging") != 0) g_cur_chg_t0 = -1;
 
     int hot_cut = hot_cutoff_check();
     chg_snapshot(charging);
@@ -4751,6 +4880,23 @@ static int count_tree(const char *dir)
     return n;
 }
 
+/* mountinfo 的 root（第 4 列）是源文件在它所在文件系统内的路径，不含挂载点。
+ * /data 是独立分区时，/data/adb/... 的 root 是 /adb/...，两种形态都认。 */
+static int root_has_prefix(const char *root, const char *prefix)
+{
+    if (!root || !prefix || !prefix[0]) return 0;
+    size_t pl = strlen(prefix);
+    while (pl > 1 && prefix[pl - 1] == '/') pl--;
+    if (!strncmp(root, prefix, pl) && (root[pl] == '/' || root[pl] == 0)) return 1;
+    if (!strncmp(prefix, "/data/", 6)) {
+        const char *alt = prefix + 5;
+        size_t al = strlen(alt);
+        while (al > 1 && alt[al - 1] == '/') al--;
+        if (al > 1 && !strncmp(root, alt, al) && (root[al] == '/' || root[al] == 0)) return 1;
+    }
+    return 0;
+}
+
 /* mountinfo 中 root 字段（第 4 列）以 prefix 开头的挂载条数。 */
 static int count_mounts_under(const char *prefix)
 {
@@ -4759,13 +4905,12 @@ static int count_mounts_under(const char *prefix)
     if (!f) return -1;
     char line[1200];
     int n = 0;
-    size_t pl = strlen(prefix);
     while (fgets(line, sizeof line, f)) {
         int col = 0;
         char *save = NULL;
         for (char *t = strtok_r(line, " ", &save); t; t = strtok_r(NULL, " ", &save)) {
             if (++col == 4) {
-                if (!strncmp(t, prefix, pl)) n++;
+                if (root_has_prefix(t, prefix)) n++;
                 break;
             }
         }
@@ -4934,6 +5079,56 @@ static void log_env(void)
     }
 }
 
+/* 从 WebUI 拉起的守护还挂在 KSU 给的 cgroup 下：划掉应用时整组被收。
+ * setsid() 只换 session、不换 cgroup；提高 oom 优先级并尽量退到上一层 pid 组。
+ * 两步都允许失败，且仅在真机（!g_sys[0]）执行，不影响测试。 */
+static void daemon_detach_env(char *cg_out, size_t cn)
+{
+    if (cg_out && cn) snprintf(cg_out, cn, "?");
+    if (g_sys[0]) return;
+
+    int fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t w = write(fd, "-1000\n", 6);
+        (void)w;
+        close(fd);
+    }
+
+    FILE *f = fopen("/proc/self/cgroup", "r");
+    if (!f) return;
+    char line[256], cg[200] = "";
+    while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, "0::", 3)) continue;
+        char *p = line + 3;
+        char *e = p + strlen(p);
+        while (e > p && (e[-1] == '\n' || e[-1] == '\r')) *--e = 0;
+        snprintf(cg, sizeof cg, "%s", p);
+        break;
+    }
+    fclose(f);
+    if (!cg[0]) return;
+    if (cg_out && cn) snprintf(cg_out, cn, "%s", cg);
+    if (!strcmp(cg, "/")) return;
+
+    char *slash = strrchr(cg, '/');
+    if (!slash || slash == cg) return;
+    *slash = 0;
+    if (!cg[0] || !strcmp(cg, "/sys") || !strcmp(cg, "/system")) return;
+
+    char path[MAXPATH];
+    snprintf(path, sizeof path, "/sys/fs/cgroup%s/cgroup.procs", cg);
+    fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char b[32];
+        int n = snprintf(b, sizeof b, "%d\n", (int)getpid());
+        if (n > 0) {
+            ssize_t w = write(fd, b, (size_t)n);
+            if (w == (ssize_t)n && cg_out && cn) snprintf(cg_out, cn, "%s", cg);
+        }
+        close(fd);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *d = getenv("SD_DATA");
@@ -5048,11 +5243,17 @@ int main(int argc, char **argv)
 
     conf_load();
     lock_acquire();
+    g_daemon_mode = 1;
+    char cg[200] = "";
+    if (!g_sys[0]) daemon_detach_env(cg, sizeof cg);
     uf_recover();
     curr_prepare();
     zones_scan();
     sync_desc();
-    log_msg("I", "daemon", "qcmon %s 启动：tick=%ds mode=%s", VER, g_c.tick, g_c.temp_mode);
+    if (!g_sys[0] && cg[0])
+        log_msg("I", "daemon", "qcmon %s 启动：tick=%ds mode=%s cgroup=%s", VER, g_c.tick, g_c.temp_mode, cg);
+    else
+        log_msg("I", "daemon", "qcmon %s 启动：tick=%ds mode=%s", VER, g_c.tick, g_c.temp_mode);
     if (g_c.log_level >= 1) log_env();
     hz_boot();
 

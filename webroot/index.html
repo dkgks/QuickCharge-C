@@ -75,7 +75,7 @@
   .hint{font-size:12px;color:var(--dim);margin-top:10px;line-height:1.6}
   .switch input{width:18px;height:18px;accent-color:var(--accent)}
   /* 纯文字提示走 block：flex 容器里的长中文串不收缩，会顶出卡片右边 */
-  #shellHint,#hotCutHint,#battSpHint,#thermalHint,#voteHint,#coreHint,#hzHint{display:block;line-height:1.55}
+  #shellHint,#hotCutHint,#battSpHint,#thermalHint,#voteHint,#coreHint,#hzHint,#ufHint,#ufTHint{display:block;line-height:1.55}
   .acts{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:4px}
   .acts.acts3{grid-template-columns:repeat(3,1fr)}
   .acts button{
@@ -83,7 +83,13 @@
     color:var(--fg);font-size:13px;font-weight:600
   }
   .acts button:active{background:var(--line)}
+  .acts button:disabled,.bigbtn:disabled{opacity:.5;transform:none;pointer-events:none}
+  .acts button:disabled::before{
+    content:"";display:inline-block;width:9px;height:9px;margin-right:6px;
+    border-radius:50%;border:1.5px solid currentColor;border-top-color:transparent;
+    animation:sp .7s linear infinite;vertical-align:-1px}
   .acts button.on{background:rgba(255,107,53,.14);border-color:var(--accent);color:var(--accent)}
+  @keyframes sp{to{transform:rotate(360deg)}}
   .bigbtn{display:block;width:100%;margin-top:24px;padding:16px 10px;border-radius:14px;
     border:1px solid var(--line);background:transparent;color:var(--fg);
     font-size:15px;font-weight:700;letter-spacing:.4px;line-height:1.3}
@@ -215,6 +221,10 @@
     <input type="checkbox" id="ufAuto"><label for="ufAuto">开启 UFCS / PPS 自动提流</label>
   </div>
   <div class="switch" id="ufHint" style="margin-top:2px">检测到公有快充就接管，拔线与超温自动交还</div>
+
+  <div class="row" style="margin-top:16px"><label for="ufT">提流熔断温度</label><span class="val" id="ufTV">—</span></div>
+  <div class="rw"><input type="range" id="ufT" min="36" max="55" step="1" value="42"></div>
+  <div class="switch" id="ufTHint" style="margin-top:2px">电池达此温度即撤回 UFCS/PPS 提流，默认 42℃，安全上限 55℃</div>
   </div></div>
 </div>
 
@@ -464,12 +474,13 @@
       if (!done) { done = true; if (t) clearTimeout(t); cb({ code: -1, out: "", err: String(e) }); }
     }
   }
-  function exec(cmd, cb) {
+  function exec(cmd, cb, ms) {
+    var to = ms || 15000;
     if (!CALL) { cb({ code: -1, out: "", err: "执行通道还没就绪" }); return; }
-    if (CALL === "name") callName(cmd, 15000, cb);
-    else if (CALL === "fn") callFn(cmd, 15000, cb);
-    else if (CALL === "sync") callSync(cmd, 15000, cb);
-    else if (CALL === "mmrl") callMmrl(cmd, 15000, cb);
+    if (CALL === "name") callName(cmd, to, cb);
+    else if (CALL === "fn") callFn(cmd, to, cb);
+    else if (CALL === "sync") callSync(cmd, to, cb);
+    else if (CALL === "mmrl") callMmrl(cmd, to, cb);
     else cb({ code: -1, out: "", err: "执行通道还没就绪" });
   }
   function connect(cb) {
@@ -536,17 +547,17 @@
     }
     return "";
   }
-  function run(arg, cb) {
+  function run(arg, cb, ms) {
     if (!MOD) { cb({ code: -1, out: "", err: "模块路径未探测到" }); return; }
     var script = shQuote(MOD + "/action.sh");
     var q = SH + " " + script + " " + arg;
     exec(q, function (r) {
       if (r.code === -1 && /not found|No such file|ENOENT/i.test(r.err)) {
-        exec("sh " + script + " " + arg, cb);
+        exec("sh " + script + " " + arg, cb, ms);
       } else {
         cb(r);
       }
-    });
+    }, ms);
   }
   function parseJSON(out) {
     var lines = String(out || "").replace(/\r/g, "").split("\n");
@@ -558,21 +569,27 @@
     }
     return null;
   }
+  var _loading = false, _loadAgain = false;
   function load(cb) {
     if (!MOD) { if (cb) cb(false); return; }
+    if (_loading) { _loadAgain = true; if (cb) cb("busy"); return; }
+    _loading = true;
     run("json", function (r) {
+      _loading = false;
       var d = parseJSON(r.out);
       if (!d) {
         fail("读取状态失败：退出码 " + r.code +
              (r.err ? "，" + pickFirstLine(r.err) : "") +
              (r.out ? "，输出 " + r.out.replace(/\s+/g, " ").slice(0, 120) : "，没有输出"));
         if (cb) cb(false);
+        if (_loadAgain) { _loadAgain = false; load(); }
         return;
       }
       okBanner();
       S = d;
       render(d);
       if (cb) cb(true);
+      if (_loadAgain) { _loadAgain = false; load(); }
     });
   }
   function hzText(d) {
@@ -715,7 +732,11 @@
     var prName = { ufcs: "UFCS", pps: "PPS", vooc: "VOOC", pd: "PD",
                    none: "未接电源", unknown: "无法识别" }[pr] || "未知";
     var prOk = (pr === "ufcs" || pr === "pps");
-    var ufT = Number(d.uf_t) || 42;
+    var ufTRaw = Number(d.uf_t);
+    var ufT = (!ufTRaw || ufTRaw < 36) ? 42 : (ufTRaw > 55 ? 55 : Math.round(ufTRaw));
+    if (rngPush("ufT", ufT)) {
+      $("ufTV").textContent = ufT + "℃";
+    }
     var ufTgt = Number(d.uf_tgt) || 4400;
     $("ufV").textContent = ufOn ? ((d.uf_ma || 0) + "mA")
       : (!ufAuto ? "已停用"
@@ -907,35 +928,60 @@
     var c = $("spark");
     if (c && c.getContext) c.getContext("2d").clearRect(0, 0, c.width, c.height);
   }
-  function apply(arg, okMsg) {
+  var _laterT = null;
+  function _later(fn, ms) { clearTimeout(_laterT); _laterT = setTimeout(fn, ms); }
+
+  var _inflight = {};
+  function apply(arg, okMsg, opts) {
+    opts = opts || {};
+    if (_inflight[arg]) return;
+    _inflight[arg] = 1;
+    var fired = false;
+    function fin(ok) {
+      delete _inflight[arg];
+      if (fired) return;
+      fired = true;
+      if (opts.done) { try { opts.done(ok); } catch (e) {} }
+      if (opts.quiet) _later(function () { load(); }, ok ? 900 : 300);
+      else load();
+    }
+    function go() {
+      /* 同步 exec 宿主会阻塞主线程，先让出一帧把禁用/转圈态画出来 */
+      setTimeout(function () { go1(); }, 30);
+    }
+    function go1() {
+      run(arg, function (r) {
+        var last = "";
+        var raw = r.err && !r.out ? r.err : (r.out || r.err || "");
+        var arr = raw.replace(/\s+$/, "").split("\n");
+        last = arr[arr.length - 1] || "";
+        if (r.code === 0) {
+          toast(okMsg, false);
+        } else {
+          toast(last || ("设置失败（" + r.code + "）"), true);
+          fail("执行 " + arg + " 失败：" + (last || r.err || ("退出码 " + r.code)));
+        }
+        fin(r.code === 0);
+      }, opts.ms || 15000);
+    }
     if (!MOD) {
       connect(function (cok) {
         if (!cok) {
           toast("执行通道未就绪", true);
           fail("未连上模块");
+          fin(false);
           return;
         }
         detectMod(function (ok) {
-          if (ok) { apply(arg, okMsg); return; }
+          if (ok) { go(); return; }
           toast("模块路径未找到", true);
           fail("未找到 Quick Charge 模块目录");
+          fin(false);
         });
       });
       return;
     }
-    run(arg, function (r) {
-      var last = "";
-      var raw = r.err && !r.out ? r.err : (r.out || r.err || "");
-      var arr = raw.replace(/\s+$/, "").split("\n");
-      last = arr[arr.length - 1] || "";
-      if (r.code === 0) {
-        toast(okMsg, false);
-      } else {
-        toast(last || ("设置失败（" + r.code + "）"), true);
-        fail("执行 " + arg + " 失败：" + (last || r.err || ("退出码 " + r.code)));
-      }
-      load();
-    });
+    go();
   }
   function ask(msg, onYes, onNo) {
     $("askMsg").textContent = msg;
@@ -1013,10 +1059,13 @@
     el.addEventListener("change", function () {
       var v = el.value;
       clearTimeout(r.t);
-      r.hold = new Date().getTime() + 2200;
+      r.hold = new Date().getTime() + 8000;
       r.t = setTimeout(function () {
-        apply(r.cmd(v), "已更新");
-      }, 240);
+        apply(r.cmd(v), "已更新", {
+          quiet: true,
+          done: function () { r.hold = new Date().getTime() + 250; }
+        });
+      }, 200);
     });
     var hit = document.createElement("div");
     hit.className = "hitz";
@@ -1213,6 +1262,14 @@
       apply(on ? "ufcs on" : "ufcs off",
             on ? "UFCS/PPS 自动提流已开启" : "UFCS/PPS 自动提流已关闭");
     });
+    bindRange("ufT", "ufTV",
+      function (v) { return v + "℃"; },
+      function (v) {
+        var n = Math.round(num(v));
+        if (n < 36) n = 36;
+        if (n > 55) n = 55;
+        return "ufcs t " + n;
+      });
     $("unlockBtn").addEventListener("click", function () {
       var el = this;
       if (!hasCls(el, "on")) {
@@ -1252,7 +1309,18 @@
       }, false);
     }
     bindTap("refresh", function () {
-      load(function (ok) { toast(ok ? "已刷新" : "刷新失败", !ok); });
+      var btn = $("refresh");
+      if (btn && btn.disabled) return;
+      if (_loading) { _loadAgain = true; toast("已在刷新中", false); return; }
+      if (btn) btn.disabled = true;
+      setTimeout(function () {
+        load(function (st) {
+          if (btn) btn.disabled = false;
+          if (st === true) toast("已刷新", false);
+          else if (st === "busy") toast("已在刷新中", false);
+          else toast("刷新失败", true);
+        });
+      }, 30);
     });
     bindTap("logClose", function () {
       if (S && Number(S.level) === 0) { toast("日志已处于关闭状态"); return; }
@@ -1263,12 +1331,26 @@
       apply("level on", "诊断日志已开启");
     });
     bindTap("rebuild", function () {
+      var btn = $("rebuild");
+      if (btn && btn.disabled) return;
       var nm = S && S.mount_mode && S.mount_mode.indexOf("nomount") === 0;
+      if (btn) { btn.disabled = true; btn.textContent = "重挂中…"; }
       toast(nm ? "正在重建注入…" : "正在重挂…");
-      apply("rebuild", nm ? "已重新注入" : "已重挂");
+      apply("rebuild", nm ? "已重新注入" : "已重挂", {
+        ms: 60000,
+        done: function () {
+          if (btn) { btn.disabled = false; btn.textContent = "重挂"; }
+        }
+      });
     });
     bindTap("restart", function () {
-      apply("restart", "守护已重启");
+      var btn = $("restart");
+      if (btn && btn.disabled) return;
+      if (btn) btn.disabled = true;
+      apply("restart", "守护已重启", {
+        ms: 30000,
+        done: function () { if (btn) btn.disabled = false; }
+      });
     });
     document.addEventListener("visibilitychange", function () {
       if (document.hidden) {

@@ -7,16 +7,17 @@
 ## 核心特性
 
 - **原生 `qcmon` ARM64 守护进程**：由 C 实现主循环与传感器读取，显著降低 Shell 子进程频繁 `fork` 带来的能耗与延迟。
-- **壳温伪装与闭环回读校验**：默认 `charge` 模式（基准 `30℃`，可调 `20–33℃`）；自动识别 `/proc/shell-temp` 格式（`idx` / `name` / `plain` 并缓存至 `run/shell.fmt`），支持三传感器（`shell_front` / `shell_frame` / `shell_back` 含连字符）回读校验（`<=2℃` 容差）与 `cool_down` 五态降流归因，异常时记录告警至 `run/shell.state`。
-- **电压红线 OVP 保护（Shell/C 双仓同步）**：`qcmon` 2 秒主循环切片监控单芯电压（`≥6000mV` 自动按芯数折算），软线 `ovp_mv`（默认 `4575mV`）连两拍或硬线 `4610mV` 单拍触发时撤掉 UFCS/PPS 电流票并写 `run/ovp.hold` 锁存至拔线；不写 `CHG_DISABLE`，停充交还原厂。
+- **壳温伪装与闭环回读校验**：默认 `charge` 模式（基准 `30℃`，可调 `20–33℃`）；自动识别 `/proc/shell-temp` 格式（`idx` / `name` / `plain` 并缓存至 `run/shell.fmt`），支持三传感器（`shell_front` / `shell_frame` / `shell_back` 含连字符）回读校验（`<=2℃` 容差）与 `cool_down` 严格只读归因（含 `odd` 节点反相识别），异常时记录告警至 `run/shell.state`。
+- **电压红线 OVP 与亮屏快充联动保护（Shell/C 双仓同步）**：`qcmon` 2 秒主循环切片监控单芯电压（`≥6000mV` 自动按芯数折算），软线 `ovp_mv`（默认 `4575mV`）连两拍或硬线 `4610mV` 单拍触发时撤掉 UFCS/PPS 电流票并调用 `scr_release()` 释放亮屏 FCC，写 `run/ovp.hold` 锁存至拔线（锁存期跳过 `uf_tick` 与 `scr_tick`）；不写 `CHG_DISABLE`，停充交还原厂。
+- **有界 UFCS / PPS 提流与协议识别**：支持 `charge_technology` 14=SVOOC / 15=UFCS / ≥16=PD 精准判定；默认 `42℃` 提流熔断保护，WebUI 提供 `36–55℃` 有界安全滑块，严禁设为 `0`。
 - **物理高温断开（Fork 新增）**：支持 `hot_cutoff`（`off` 或 `42–55℃`），超温恢复真实温控并在降温 `3℃` 后自动重接。
-- **全套温控与快充解锁**：支持核温（`core` / `noncore` `20–100℃`）、电池温度（`batt` `20–45℃`）及快充电流限制解除（`unlock`）。
+- **全套温控与快充解锁**：支持核温（`core` / `noncore` `20–100℃`）、电池温度（`batt` `20–45℃`）及快充电流限制解除（`unlock`，充电状态门控 + 回读校验 + 20s 功率观测）。
 - **高刷锁定与守护**：支持 `90–185Hz`（`soft` / `hard`）锁定与 `hzguard` 掉刷监控。
-- **安全与体验优化**：移除安装期弹窗；诊断日志默认开启（两态开关 `on` / `off`），`tiers` 面板支持双路径探测与限流点归因；拔线时清理 `scr.fail` 并保留 `fcc.norm`。
+- **守护保活与体验优化**：移除安装期弹窗；`qcmon` 真机启动自动设置 `oom_score_adj=-1000` 并脱离 WebUI cgroup 子组防划掉误杀；`count_mounts_under` 与卸载逻辑兼容 `/data` 剥离前缀；WebUI 采用单飞 `load()`、`_inflight` 去重、900ms 合并刷新与 `:disabled` 旋转反馈。
 
 ## 快速上手
 
-1. 前往 [Releases](https://github.com/dkgks/QuickCharge-C/releases/latest) 下载 `QuickCharge-v3.1.28-c.zip`。
+1. 前往 [Releases](https://github.com/dkgks/QuickCharge-C/releases/latest) 下载 `QuickCharge-v3.1.29-c.zip`。
 2. 在 Magisk / KernelSU / APatch 中刷入模块并重启（模块内已内置经 CI 静态/交叉编译验证的 ARM64 `bin/qcmon`）。
 3. 通过 **WebUI** 或 `action.sh` / `qcmon` 命令行管理。
 
@@ -28,7 +29,8 @@
 | 基准壳温 (`shell_temp`) | `30℃` | `20–33℃`（动态曲线偏移 `+12℃`） |
 | 物理高温断开 (`hot_cutoff`) | `off` | `off` / `42–55℃`（滞回 `3℃`） |
 | 电池/核温伪装 | `off` | 电池 `20–45℃`，核心/非核心 `20–100℃` |
-| 电压红线 (`ovp_guard`/`ovp_mv`) | `1` / `4575` | 单芯过压撤票交还原厂（软线 `4300–4650mV` 连两拍 / 硬线 `4610mV` 单拍） |
+| 电压红线 (`ovp_guard`/`ovp_mv`) | `1` / `4575` | 单芯过压撤票并释放亮屏 FCC 交还原厂（软线 `4300–4650mV` 连两拍 / 硬线 `4610mV` 单拍） |
+| UFCS 提流熔断 (`ufcs_auto`/`ufcs_t`) | `1` / `42℃` | 自动接管 UFCS/PPS，WebUI 滑块有界 `36–55℃`（严禁设 `0`） |
 | 快充解锁 (`chg_unlock`) | `0`（关） | `on` / `off` |
 | 诊断日志 (`log_level`) | `2`（开） | `on`（默认开启详细级）/ `off`（仅留错误） |
 | 轮询周期 (`tick`) | `15s` | 守护进程巡检间隔 |

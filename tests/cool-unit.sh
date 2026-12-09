@@ -673,10 +673,208 @@ SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$MOD \
     sh "$MOD/action.sh" ovp 4500 >/dev/null 2>&1
 chk "action.sh ovp 4500 写入 state.conf" \
     "$(grep '^ovp_mv=' "$BASE/data/state.conf" | cut -d= -f2)" "4500"
+chk "action.sh status 显示电压红线 4500mV" \
+    "$(SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
+       SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$MOD \
+       sh "$MOD/action.sh" status 2>/dev/null | grep -c '电压红线  4500mV')" "1"
+
+echo "[19] v3.1.29 回归：tech 14/15/16 / mountinfo 去/data前缀 / now<last 跨开机 / normal_current_now 沉底 / 3s 充电防抖 / unlock 充电闸+回读+20s观测 / odd 归因 / cgroup 脱离"
+setup
+mkdir -p "$ROOT/ps/usb" "$ROOT/oplus/usb"
+printf '1\n' >"$ROOT/ps/usb/online"
+printf '14\n' >"$ROOT/oplus/battery/charge_technology"
+chk "tech=14 判为 vooc（SVOOC）" "$(run_qc 'SD_OPLUS_USB="'"$ROOT/oplus/usb"'"; sd_proto_resolve; printf "%s" "$_sd_proto"')" "vooc"
+printf '15\n' >"$ROOT/oplus/battery/charge_technology"
+chk "tech=15 判为 ufcs" "$(run_qc 'SD_OPLUS_USB="'"$ROOT/oplus/usb"'"; sd_proto_resolve; printf "%s" "$_sd_proto"')" "ufcs"
+printf '16\n' >"$ROOT/oplus/battery/charge_technology"
+chk "tech=16 判为 pd" "$(run_qc 'SD_OPLUS_USB="'"$ROOT/oplus/usb"'"; sd_proto_resolve; printf "%s" "$_sd_proto"')" "pd"
+
+# mountinfo /data 剥离前缀与按来源过滤卸载
+setup
+mkdir -p "$BASE/ovr/vendor/etc" "$BASE/fake_sys/vendor/etc"
+printf 'a\n' >"$BASE/ovr/vendor/etc/a.xml"
+printf 'b\n' >"$BASE/ovr/vendor/etc/b.xml"
+cat >"$BASE/mi" <<'EOF'
+38 35 253:5 /adb/modules/quickcharge/files/vendor/etc/a.xml /vendor/etc/a.xml rw,relatime - ext4 /dev/block/dm-6 rw
+39 35 253:5 /adb/modules/other/files/vendor/etc/b.xml /vendor/etc/b.xml rw,relatime - ext4 /dev/block/dm-6 rw
+EOF
+out=$(run_qc '
+    MODDIR=/data/adb/modules/quickcharge
+    SD_OVERRIDES=/data/adb/modules/quickcharge/files
+    SD_BACKUP=/data/adb/qc_bak
+    SD_MOUNTINFO="'"$BASE/mi"'"
+    _sd_mnt_ours_list | tr "\n" " "
+')
+chk "_sd_mnt_ours_list 识别 /adb/... 内核前缀且仅含本模块" "$out" "/vendor/etc/a.xml "
+out=$(run_qc '
+    mkdir -p "'"$BASE"'/data/files"
+    MODDIR=/data/adb/modules/quickcharge
+    SD_OVERRIDES=/data/adb/modules/quickcharge/files
+    SD_MOUNTINFO="'"$BASE/mi"'"
+    # 用本机存在的目录绕过 [ -d "$SD_OVERRIDES" ] 仅测试前缀匹配逻辑
+    awk_ok=0
+    cat >"'"$BASE"'/mi_local" <<MIEOF
+38 35 253:5 /adb/modules/quickcharge/files/vendor/etc/a.xml /vendor/etc/a.xml rw - ext4 /dev/dm-6 rw
+MIEOF
+    _sd_root_pfx | grep -qxF "/adb/modules/quickcharge/files/" && awk_ok=1
+    printf "%s" "$awk_ok"
+')
+chk "_sd_root_pfx 生成去 /data 前缀路径" "$out" "1"
+
+# sd_umount_overrides 先算 ours 再卸，不误卸其它模块挂载
+setup
+mkdir -p "$BASE/mroot/files/tmp" "$BASE/mroot/other"
+printf 'a\n' >"$BASE/mroot/files/tmp/qc_a.xml"
+printf 'b\n' >"$BASE/mroot/files/tmp/qc_b.xml"
+printf 'a\n' >"$BASE/target_a.xml"
+printf 'b\n' >"$BASE/target_b.xml"
+printf '%s\n%s\n' "$BASE/target_a.xml" "$BASE/target_b.xml" >"$BASE/data/mounts.list"
+cat >"$BASE/mi_um" <<EOF
+38 35 253:5 $BASE/mroot/files/tmp/qc_a.xml $BASE/target_a.xml rw - ext4 /dev/dm-6 rw
+39 35 253:5 /data/adb/modules/other/qc_b.xml $BASE/target_b.xml rw - ext4 /dev/dm-6 rw
+EOF
+cat >"$BASE/pm_um" <<EOF
+/dev/dm-6 $BASE/target_a.xml ext4 ro 0 0
+/dev/dm-6 $BASE/target_b.xml ext4 ro 0 0
+EOF
+out=$(run_qc '
+    MODDIR="'"$BASE/mroot"'"
+    SD_OVERRIDES="'"$BASE/mroot/files"'"
+    SD_BACKUP="'"$BASE/mroot/bak"'"
+    SD_MOUNTINFO="'"$BASE/mi_um"'"
+    SD_PROC_MOUNTS="'"$BASE/pm_um"'"
+    umount() { [ "$1" = "-l" ] && shift; printf "%s\n" "$1" >>"'"$BASE/um.log"'"; return 0; }
+    sd_umount_overrides
+    sort -u "'"$BASE/um.log"'" 2>/dev/null | tr "\n" " "
+')
+chk "sd_umount_overrides 仅卸载本模块挂载不碰其它模块" "$out" "$BASE/target_a.xml "
+
+# now < last 跨开机守卫（ovr.try / mw.state / nm.lock）
+setup; mkdir -p "$BASE/data/run"
+printf '10000\n' >"$BASE/data/run/ovr.try"
+chk "ovr.try 跨开机 now<last 放行" "$(run_qc 'SD_MW_UP=100 sd_ovr_rebuild_guard; printf "%s" "$?"')" "0"
+chk "ovr.try 同次开机 20s 内拦截" "$(run_qc 'SD_MW_UP=110 sd_ovr_rebuild_guard; printf "%s" "$?"')" "1"
+
+setup; mkdir -p "$BASE/data/run"
+printf '10000 3\n' >"$BASE/data/run/mw.state"
+: >"$BASE/data/built.id"
+out=$(run_qc '
+    SD_MW_UP=100 SD_ADB="'"$BASE/adb"'" SD_PROC_MOUNTS="'"$BASE/none"'" SD_MOUNTINFO="'"$BASE/none"'"
+    sd_mount_overrides() { :; }
+    sd_mount_watch
+    cat "$SD_RUN/mw.state" 2>/dev/null | tr -d "\r\n"
+')
+chk "mw.state 跨开机 now<last 清零重试计数并重新计时" "$out" "100 1"
+
+setup; mkdir -p "$BASE/data/run/nm.lock" "$BASE/adb/modules/meta-nomount" "$BASE/nmmod/system/tmp"
+printf '10000\n' >"$BASE/data/run/nm.lock/at"
+printf 'tmp/x.xml\n' >"$BASE/data/nm.list"
+printf 'x\n' >"$BASE/nmmod/system/tmp/x.xml"
+cat >"$BASE/adb/modules/meta-nomount/nm" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$BASE/adb/modules/meta-nomount/nm"
+out=$(run_qc '
+    SD_UPTIME=100 SD_ADB="'"$BASE/adb"'" SD_NM_ROOT="'"$BASE/nmmod/system"'"
+    sd_nm_reload
+    printf "%s:%s" "$?" "$_sd_nm_why"
+')
+case "$out" in
+    *"另一处正在注入"*) bad "nm.lock 跨开机 now<last 仍误拦: $out" ;;
+    *) ok "nm.lock 跨开机 now<last 自动破锁不再误拦" ;;
+esac
+
+# normal_current_now 沉底（低于 charge_control_limit）
+setup
+printf '2000\n' >"$ROOT/ps/battery/normal_current_now"
+printf '2000\n' >"$ROOT/ps/battery/charge_control_limit"
+chk "normal_current_now 优先级低于 charge_control_limit" \
+    "$(run_qc 'SD_CURR_NODES="'"$ROOT/ps/battery/normal_current_now $ROOT/ps/battery/charge_control_limit"'"; _sd_curr_nodes=""; sd_scr_fcc_node && printf "%s" "${_sd_sf##*/}"')" \
+    "charge_control_limit"
+
+# 守护模式下 3s 持续 Charging 防抖 + 单次调用保持兼容
+setup
+chk "单次调用保持 Charging 小读数按 mA 认" \
+    "$(run_qc 'sd_i_norm "$SD_PS/battery/current_now" 8000; printf "%s" "$_sd_rv"')" "8000000"
+out=$(run_qc '
+    _sd_in_daemon=1
+    SD_UPTIME=10; sd_i_norm "$SD_PS/battery/current_now" 8000; a=$_sd_rv
+    SD_UPTIME=11; sd_i_norm "$SD_PS/battery/current_now" 8000; b=$_sd_rv
+    SD_UPTIME=14; sd_i_norm "$SD_PS/battery/current_now" 8000; c=$_sd_rv
+    printf "%s:%s:%s" "$a" "$b" "$c"
+')
+chk "守护模式插电 0s/1s 保持 uA、4s 后锁 mA" "$out" "8000:8000:8000000"
+
+# sd_unlock_tick 充电闸 + 回读校验 + 20s 功率观测
+setup
+printf 'chg_unlock=1\n' >>"$BASE/data/state.conf"
+printf '5\n' >"$ROOT/ps/battery/thermal_charging"
+printf 'Discharging\n' >"$ROOT/ps/battery/status"
+run_qc 'sd_unlock_tick'
+chk "sd_unlock_tick 未充电不写 0" "$(tr -d ' \r\n' <"$ROOT/ps/battery/thermal_charging")" "5"
+
+printf 'Charging\n' >"$ROOT/ps/battery/status"
+printf '4000000\n' >"$ROOT/ps/battery/voltage_now"
+printf -- '-2500000\n' >"$ROOT/ps/battery/current_now"
+out=$(run_qc '
+    SD_UPTIME=100; sd_unlock_tick
+    v1=$(tr -d " \r\n" <"$SD_PS/battery/thermal_charging")
+    SD_UPTIME=120; sd_unlock_tick
+    w=$(grep -c "写 0 后功率没变化" "$SD_LOG" 2>/dev/null || echo 0)
+    printf "%s:%s" "$v1" "$w"
+')
+chk "sd_unlock_tick 充电写 0 + 20s 功率无变化记 W" "$out" "0:1"
+
+setup
+printf 'chg_unlock=1\n' >>"$BASE/data/state.conf"
+printf '5\n' >"$ROOT/ps/battery/thermal_charging"
+out=$(run_qc '
+    sd_read1() {
+        case "$1" in
+            *thermal_charging) _sd_rv=5; return 0 ;;
+        esac
+        _sd_rv=""
+        IFS= read -r _sd_rv <"$1" 2>/dev/null || return 1
+        _sd_rv=${_sd_rv%"$SD_CR"}
+        return 0
+    }
+    SD_UPTIME=100; sd_unlock_tick
+    grep -c "写不进 0" "$SD_LOG" 2>/dev/null || echo 0
+')
+chk "sd_unlock_tick 只读吞写回读校验告警" "$out" "1"
+
+# odd 归因（壳温压住 + |ibat|>2.5A）且 cool_down 只读
+setup; mkdir -p "$BASE/data/run"
+printf 'ok=1 why=ok fmt=none up=10 max=30\n' >"$BASE/data/run/shell.state"
+printf -- '-4000000\n' >"$ROOT/ps/battery/current_now"
+setcool 10
+chk "cool=10 且 ok=1 且 |ibat|=4A -> odd" "$(run_qc 'sd_pwr_cause 10; printf "%s" "$_sd_pwr_cause"')" "odd"
+run_cool 1
+chk "odd 态 cool_down 仍严格只读（保持 10）" "$(cool)" "10"
+grep -q '本机该节点语义与预期不同' "$BASE/data/log.txt" 2>/dev/null \
+    && ok "odd 态日志记录语义提示" || bad "odd 态缺日志提示"
+
+# sd_xf_hightemp 记录翻转属性名 + sd_dump_env 走 sd_zone_real_v
+setup
+printf '<cfg enable="true" boost="true"/>\n' >"$BASE/in.xml"
+run_qc 'sd_xf_hightemp "'"$BASE/in.xml"'" "'"$BASE/out.xml"'"'
+grep -q '高温保护翻转:' "$BASE/data/log.txt" 2>/dev/null && grep -q 'enable="false"' "$BASE/out.xml" \
+    && ok "sd_xf_hightemp 翻转并记录属性名" || bad "sd_xf_hightemp 异常"
+grep -q 'sd_zone_real_v "\$sentinel"' "$MOD/lib/qc.sh" \
+    && ok "sd_dump_env 使用 sd_zone_real_v" || bad "sd_dump_env 未用 sd_zone_real_v"
+
+# cgroup 脱离 / oom_score_adj / setsid 绝对路径 / action.sh ufcs t 拒绝 0
+grep -q 'oom_score_adj' "$MOD/service.sh" && grep -q 'cgroup.procs' "$MOD/service.sh" \
+    && ok "service.sh 含 oom_score_adj 与 cgroup 脱离" || bad "service.sh 缺 cgroup 脱离"
+grep -q '/system/bin/setsid' "$MOD/lib/qc.sh" \
+    && ok "lib/qc.sh 按绝对路径查找 setsid" || bad "lib/qc.sh 缺 setsid 绝对路径查找"
+setup
+rc_uf0=0
 SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
 SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$MOD \
-    sh "$MOD/action.sh" status 2>/dev/null | grep -q '电压红线  4500mV' \
-    && ok "action.sh status 显示电压红线 4500mV" || bad "action.sh status 缺电压红线"
+    sh "$MOD/action.sh" ufcs t 0 >/dev/null 2>&1 || rc_uf0=$?
+chk "action.sh ufcs t 0 拒绝执行" "$([ "$rc_uf0" -ne 0 ] && echo rejected || echo accepted)" "rejected"
 
 echo
 echo "结果：通过 $PASS，失败 $FAIL"

@@ -76,9 +76,25 @@ sd_daemon() {
     local lock="$SD_RUN/daemon.lock" holder tick
     local mode last_mode="" cnt=0 _hzr=0 _hz_n=0 _sd_chg=0 _ws=0 _sd_sp_cleared=0
     local _log_out="" _log_cnt=0 _sd_scr_once=0 _pid=""
-    local _bst=""
+    local _bst="" _cg="" _cgup=""
     _sd_sp=""
     _sd_reload=0
+    _sd_in_daemon=1
+
+    # 从 WebUI 拉起的守护可能挂在 KSU 的 pid cgroup 下，划掉应用时整组被清理；
+    # 尽最大努力提高 oom 优先级并退到上一层 cgroup，写不进也不影响启动。
+    [ -w /proc/$$/oom_score_adj ] && printf '%s\n' -1000 >/proc/$$/oom_score_adj 2>/dev/null
+    if [ -r /proc/$$/cgroup ]; then
+        _cg=$(sed -n 's/^0:://p' /proc/$$/cgroup 2>/dev/null | head -1)
+        if [ -n "$_cg" ] && [ "$_cg" != "/" ]; then
+            _cgup=${_cg%/*}
+            [ -n "$_cgup" ] || _cgup="/"
+            if [ "$_cgup" != "/" ] && [ -w "/sys/fs/cgroup$_cgup/cgroup.procs" ]; then
+                printf '%s\n' "$$" >"/sys/fs/cgroup$_cgup/cgroup.procs" 2>/dev/null && \
+                    _cg=$(sed -n 's/^0:://p' /proc/$$/cgroup 2>/dev/null | head -1)
+            fi
+        fi
+    fi
 
     mkdir -p "$SD_RUN" 2>/dev/null
     printf '%s\n' "$$" >"$SD_RUN/launch.pid" 2>/dev/null
@@ -141,7 +157,7 @@ sd_daemon() {
     sd_state_load
     sd_zone_scan
     sd_session daemon "守护启动"
-    sd_info daemon "守护启动 pid=$$"
+    sd_info daemon "守护启动 pid=$$ cgroup=${_cg:-?}"
     sd_uf_recover
 
     trap 'sd_info daemon "收到 TERM，退出"; sd_uf_release "守护退出"; sd_spoof_clear; sd_shell_emul 0; sd_scr_release; sd_unlock_restore; rm -rf "$SD_RUN/daemon.lock"; rm -f "$SD_RUN/daemon.pid" "$SD_RUN/daemon.ver" "$SD_RUN/launch.pid"; exit 0' TERM INT
@@ -220,6 +236,7 @@ sd_daemon() {
         _sd_chg=0
         sd_batt_status_v
         case "$_sd_rv" in Charging|Full) _sd_chg=1 ;; esac
+        [ "$_sd_chg" = 1 ] || _sd_cur_chg_t0=""
         sd_batt_temp_v
         case "$_sd_rv" in
             ''|*[!0-9-]*) _sd_temp_fail=$((_sd_temp_fail + 1)) ;;
