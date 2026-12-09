@@ -1,6 +1,6 @@
 # Quick Charge v3.1.29-c (Native C)
 
-采用高价值全量合入策略（方案 B + 有界 UFCS 安全滑块），与 Shell 版保持 1:1 同步，将上游 `XiaohaoQvQ/QuickCharge` / `QuickCharge-C` `v3.2.27`–`v3.2.40`（`3.3.0-c`–`3.3.14-c`）中的 9 项核心安全/可靠性修复与 WebUI 响应重构合入原生 `qcmon` 守护与共享脚本，保持 `cool_down` 严格只读与精简双仓架构（`versionCode: 3012900`）。
+与 Shell 版保持 1:1 同步，将上游 `XiaohaoQvQ/QuickCharge` / `QuickCharge-C` `v3.2.27`–`v3.2.40`（`3.3.0-c`–`3.3.14-c`）中的 9 项核心安全/可靠性修复与 WebUI 响应重构合入原生 `qcmon` 守护与共享脚本，并新增有界 UFCS 提流熔断温度滑块（`36–55℃`，默认 `42℃`），保持 `cool_down` 严格只读与精简双仓架构（`versionCode: 3012900`）。
 
 ## 主要变更
 
