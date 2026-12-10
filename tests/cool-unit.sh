@@ -876,6 +876,52 @@ SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$MOD \
     sh "$MOD/action.sh" ufcs t 0 >/dev/null 2>&1 || rc_uf0=$?
 chk "action.sh ufcs t 0 拒绝执行" "$([ "$rc_uf0" -ne 0 ] && echo rejected || echo accepted)" "rejected"
 
+echo "[20] v3.1.30 回归：sd_xf_fps 取文件最高帧率 / sd_dump_env 统计去 /data 前缀 mounts"
+setup
+cat >"$BASE/fps_120.xml" <<'EOF'
+<Thermal>
+  <Item fps="120"/>
+  <Item fps="90.5"/>
+  <Item fps="60"/>
+</Thermal>
+EOF
+run_qc 'sd_xf_fps "'"$BASE/fps_120.xml"'" "'"$BASE/fps_120.out"'"'
+chk "sd_xf_fps 120/90.5/60 全替换成最高档 120" "$(grep -c 'fps="120"' "$BASE/fps_120.out" 2>/dev/null || true)" "3"
+chk "sd_xf_fps 不越界写 144" "$(grep -c 'fps="144"' "$BASE/fps_120.out" 2>/dev/null || true)" "0"
+chk "sd_xf_fps 替换小数 90.5" "$(grep -c 'fps="90.5"' "$BASE/fps_120.out" 2>/dev/null || true)" "0"
+
+cat >"$BASE/fps_165.xml" <<'EOF'
+<Thermal>
+  <Item fps="165"/>
+  <Item fps="120"/>
+  <Item fps="60"/>
+</Thermal>
+EOF
+run_qc 'sd_xf_fps "'"$BASE/fps_165.xml"'" "'"$BASE/fps_165.out"'"'
+chk "sd_xf_fps 165Hz 档保留 165" "$(grep -c 'fps="165"' "$BASE/fps_165.out" 2>/dev/null || echo 0)" "3"
+
+cat >"$BASE/fps_none.xml" <<'EOF'
+<Thermal><Item level="1"/></Thermal>
+EOF
+rc_nf=0
+run_qc 'sd_xf_fps "'"$BASE/fps_none.xml"'" "'"$BASE/fps_none.out"'"' || rc_nf=$?
+chk "sd_xf_fps 无 fps 属性返回 0 并原样复制" "$rc_nf:$(cat "$BASE/fps_none.out" 2>/dev/null)" "0:<Thermal><Item level=\"1\"/></Thermal>"
+
+setup
+cat >"$BASE/mi_env" <<'EOF'
+6928 34 254:45 /adb/modules/quickcharge/files/odm/etc/a.xml /odm/etc/a.xml rw - f2fs /dev/block/dm-45 rw
+7108 34 254:45 /adb/modules/quickcharge/files/odm/etc/b.xml /odm/etc/b.xml rw - f2fs /dev/block/dm-45 rw
+9001 34 254:45 /adb/modules/other/files/x.xml /odm/etc/x.xml rw - f2fs /dev/block/dm-45 rw
+EOF
+out=$(run_qc '
+    SD_OVERRIDES="/data/adb/modules/quickcharge/files"
+    SD_MOUNTINFO="'"$BASE/mi_env"'"
+    MODDIR="'"$MOD"'"
+    sd_dump_env
+    grep -o "mounts=[0-9]*" "$SD_LOG" 2>/dev/null | head -1
+')
+chk "sd_dump_env 识别去 /data 前缀正确统计 mounts=2" "$out" "mounts=2"
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

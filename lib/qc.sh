@@ -335,12 +335,20 @@ sd_dump_env() {
     _sd_emit I env "state=$(sd_state_dump)"
 
     # 覆盖层状态：产物数 / mountinfo 挂载条数 / 注入方式 / 存活三态
-    local _ovn _ovm _ovnm _ovalive _mi="${SD_MOUNTINFO:-/proc/self/mountinfo}"
+    local _ovn _ovm _ovnm _ovalive _mi="${SD_MOUNTINFO:-/proc/self/mountinfo}" _od _mpfx
     _ovn=$(sd_ovr_file_count)
-    _ovm=$(awk -v b="$SD_OVERRIDES/" '
+    _od="${SD_OVERRIDES%/}"
+    _mpfx="$_od/"
+    case "$_od" in /data/*) _mpfx="$_mpfx|/${_od#/data/}/" ;; esac
+    _ovm=$(awk -v P="$_mpfx" '
+        BEGIN { np = split(P, pf, "|") }
         { i = 0
           for (k = 1; k <= NF; k++) if ($k == "-") { i = k; break }
-          if (i > 0 && index($4, b) == 1) n++ }
+          if (i > 0) {
+              for (j = 1; j <= np; j++) {
+                  if (pf[j] != "" && index($4, pf[j]) == 1) { n++; break }
+              }
+          } }
         END { print n + 0 }' "$_mi" 2>/dev/null)
     case "$_ovm" in ''|*[!0-9]*) _ovm=0 ;; esac
     _ovnm=$(sd_mount_mode)
@@ -2726,8 +2734,17 @@ sd_xf_control() {
     sed 's/\([A-Za-z_]\{1,\}="\)true\("\)/\1false\2/g' "$1" 2>/dev/null >"$2"
 }
 
+# 温度等级 → 帧率表：取文件内已有的最高 fps 再统一替换，避免 120Hz 屏越界写 144 回落 90，也不反压 165Hz 屏
 sd_xf_fps() {
-    sed 's/fps="[0-9.]\{1,\}"/fps="144"/g' "$1" 2>/dev/null >"$2"
+    local max
+    max=$(grep -o 'fps="[0-9.]\{1,\}"' "$1" 2>/dev/null |
+          sed 's/^fps="//; s/"$//' | sort -n | tail -1)
+    case "$max" in
+        ''|*[!0-9.]*)
+            cp -f "$1" "$2" 2>/dev/null
+            return 0 ;;
+    esac
+    sed "s/fps=\"[0-9.]\{1,\}\"/fps=\"$max\"/g" "$1" 2>/dev/null >"$2"
 }
 
 sd_xf_legacy() {
