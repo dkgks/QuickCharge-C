@@ -2734,17 +2734,10 @@ sd_xf_control() {
     sed 's/\([A-Za-z_]\{1,\}="\)true\("\)/\1false\2/g' "$1" 2>/dev/null >"$2"
 }
 
-# 温度等级 → 帧率表：取文件内已有的最高 fps 再统一替换，避免 120Hz 屏越界写 144 回落 90，也不反压 165Hz 屏
+# 温度等级 → 帧率表：统一写 144（ColorOS 中越界值等效「不限制」，系统保持最高档；
+# 改成文件内最大值 120 在部分 120Hz ROM 上反而触发切档失败回落 60 帧）。
 sd_xf_fps() {
-    local max
-    max=$(grep -o 'fps="[0-9.]\{1,\}"' "$1" 2>/dev/null |
-          sed 's/^fps="//; s/"$//' | sort -n | tail -1)
-    case "$max" in
-        ''|*[!0-9.]*)
-            cp -f "$1" "$2" 2>/dev/null
-            return 0 ;;
-    esac
-    sed "s/fps=\"[0-9.]\{1,\}\"/fps=\"$max\"/g" "$1" 2>/dev/null >"$2"
+    sed 's/fps="[0-9.]\{1,\}"/fps="144"/g' "$1" 2>/dev/null >"$2"
 }
 
 sd_xf_legacy() {
@@ -4282,7 +4275,7 @@ sd_pwr_brief() {
 }
 
 sd_cool_tick() {
-    local cur prev_cause
+    local cur prev_cause _bt
 
     if ! sd_cool_node; then
         if [ "$_sd_cool_log" != none ]; then
@@ -4323,9 +4316,11 @@ sd_cool_tick() {
             low_power)
                 sd_warn charge "cool_down=1 = ColorOS 的「仅 10W 充电」开关被打开，与温度无关；关掉它才会恢复" ;;
             odd)
-                sd_info charge "cool_down=${cur} 但电池电流仍很大，未见限流；本机该节点语义与预期不同，不介入" ;;
+                sd_info charge "cool_down=${cur} 但电池电流仍 ≥2.5A，按设计不介入（避免把正常充电误判成降流）" ;;
             thermal)
-                sd_info charge "壳温已压住但仍被降流（多为电芯 NTC 或系统阶段策略：batt=${_sd_batt_sp_real:-?}℃）" ;;
+                _bt="?"
+                sd_batt_real_v && _bt=$_sd_rv
+                sd_info charge "壳温已压住但仍被降流（多为电芯 NTC 或系统阶段策略：batt=${_bt}℃）" ;;
         esac
     fi
     return 0
@@ -4476,17 +4471,22 @@ sd_uf_batt_mv() {
     return 1
 }
 
-# 比例步进：死区 ±80mV，step=err/2 限幅 [-800, +400]，输出限幅 [1000, 6000]。
+# 比例步进：端电压 = OCV + I×R（6A 下 IR 抬升可达 ~300mV）。
+# 死区 ±50mV，超目标快降（-10 mA/mV，单拍下限 -3000），低于目标温和升流（+0.25 mA/mV，单拍上限 +200），输出限幅 [800, 6000]。
 sd_uf_next() {
     local ma="$1" mv="$2" tgt err raw
     tgt=$(sd_uf_mv)
     err=$((tgt - mv))
-    if [ "$err" -le 80 ] && [ "$err" -ge -80 ]; then _sd_uf_next=$ma; return 0; fi
-    raw=$((err / 2))
-    [ "$raw" -gt 400 ] && raw=400
-    [ "$raw" -lt -800 ] && raw=-800
+    if [ "$err" -le 50 ] && [ "$err" -ge -50 ]; then _sd_uf_next=$ma; return 0; fi
+    if [ "$err" -lt 0 ]; then
+        raw=$((err * 10))
+        [ "$raw" -lt -3000 ] && raw=-3000
+    else
+        raw=$((err / 4))
+        [ "$raw" -gt 200 ] && raw=200
+    fi
     raw=$((ma + raw))
-    [ "$raw" -lt 1000 ] && raw=1000
+    [ "$raw" -lt 800 ] && raw=800
     [ "$raw" -gt 6000 ] && raw=6000
     _sd_uf_next=$raw
     return 0
@@ -4608,6 +4608,13 @@ sd_uf_engage() {
     local p="$1" orig=0
     _sd_uf_u=""
     sd_uf_vusb_ok || return 1
+    # 高电量区间由原厂按阶段收流，强行接管只会顶压或压低实际电流
+    if sd_ps_attr_v capacity; then
+        case "$_sd_rv" in
+            ''|*[!0-9]*) ;;
+            *) [ "$_sd_rv" -ge 70 ] && return 0 ;;
+        esac
+    fi
     sd_uf_batt_mv || return 1
     sd_batt_real_v || return 1
     [ "$_sd_rv" -lt "$(sd_uf_tmax)" ] || return 1
@@ -4669,7 +4676,7 @@ sd_uf_engage() {
 }
 
 sd_uf_tick() {
-    local p rv="" lp="" _lu_orig="" _lu_u="" _sp="" _sma="" _smv="" tgt
+    local p rv="" lp="" _lu_orig="" _lu_u="" _sp="" _sma="" _smv="" tgt _sd_uf_warn
     [ -f "$SD_RUN/ovp.hold" ] && return 0
     sd_proto_forget
     sd_proto_resolve
@@ -4749,6 +4756,26 @@ sd_uf_tick() {
             fi
         fi
         sd_uf_batt_mv || return 0
+        # 逼近 OVP 软线时不再依赖 P 控制慢降：先压到 1500mA 消除 IR 抬升；
+        # 到 ovp_mv-35 附近主动交还 + 60 秒冷却（不写 ovp.hold，避免一次触发锁死到拔线）。
+        _sd_uf_warn=$(sd_state_int ovp_mv 4575 4300 4650)
+        if [ "$_sd_uf_mv" -ge $((_sd_uf_warn - 35)) ]; then
+            sd_uf_release "端电压 ${_sd_uf_mv}mV 逼近红线"
+            sd_uf_cool 60
+            return 0
+        fi
+        tgt=$(sd_uf_mv)
+        if [ "$_sd_uf_mv" -ge $((tgt + 120)) ] && [ "$_sd_uf_ma" -gt 1500 ]; then
+            _sd_uf_ma=1500
+            if sd_uf_put "$_sd_uf_d" "$_sd_uf_ma"; then
+                _sd_uf_clamp=0
+                printf '%s %s %s\n' "$p" "$_sd_uf_ma" "$_sd_uf_mv" >"$SD_UF_STATE" 2>/dev/null
+                sd_info charge "UFCS 逼近红线：端电压 ${_sd_uf_mv}mV，票值压到 1500mA"
+                return 0
+            fi
+            sd_uf_release "票值写不进"
+            return 1
+        fi
         sd_uf_next "$_sd_uf_ma" "$_sd_uf_mv"
         if [ "$_sd_uf_next" != "$_sd_uf_ma" ]; then
             sd_uf_put "$_sd_uf_d" "$_sd_uf_next" || { sd_uf_release "票值写不进"; return 1; }

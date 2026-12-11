@@ -869,7 +869,7 @@ chk "qcmon 自动接管 UFCS force_active=1" "$(val "$ROOT/proc/oplus-votable/UF
 has "qcmon 记录 UFCS 接管" "UFCS 接管：" "$BASE/data/log.txt"
 [ -f "$BASE/data/run/ufcs.lease" ] && ok "qcmon 写租约 ufcs.lease" || bad "qcmon 未写 ufcs.lease"
 chk "qcmon 租约含单位三字段" "$(cat "$BASE/data/run/ufcs.lease" 2>/dev/null | tr -d '\r\n')" "ufcs 1500 ua"
-chk "2S 7600mV 2s 切片比例加票 >=1800000µA" "$([ "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_val")" -ge 1800000 ] && echo 1 || echo 0)" "1"
+chk "2S 7600mV 2s 切片比例加票 >=1650000µA" "$([ "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_val")" -ge 1650000 ] && echo 1 || echo 0)" "1"
 printf 'Full\n' >"$ROOT/sys/class/power_supply/battery/status"
 sleep 4
 chk "qcmon Full 满电态撤销 force_active=0" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "0"
@@ -1420,7 +1420,7 @@ screen_on
 run sensor >/dev/null
 chk "C: odd 场景 cool_down 严格只读（保持 10）" "$(val "$ROOT/sys/class/oplus_chg/battery/cool_down")" "10"
 has "C: |ibat|>2.5A 且壳温压住归因 odd" "cool=10 cause=odd " "$BASE/data/log.txt"
-has "C: odd 记录节点语义不符提示" "本机该节点语义与预期不同，不介入" "$BASE/data/log.txt"
+has "C: odd 记录节点语义不符提示" "电池电流仍 ≥2.5A，按设计不介入" "$BASE/data/log.txt"
 
 # 34e. normal_current_now 沉底于 charge_control_limit 之后
 setup
@@ -1438,6 +1438,45 @@ case "$(val "$BASE/data/run/fcc.node")" in
     *charge_control_limit) ok "C: normal_current_now 沉底，优先选 charge_control_limit" ;;
     *) bad "C: FCC 节点优先级错：$(val "$BASE/data/run/fcc.node")" ;;
 esac
+
+# ============================================================ 35. v3.1.31 C 侧回归
+echo "[35] v3.1.31 C 侧回归：>=70% 不接管 / 逼近红线急降 1500 与温和交还"
+setup
+state charge 30
+mkdir -p "$ROOT/proc/oplus-votable/UFCS_CURR" \
+         "$ROOT/sys/class/oplus_mms/ufcs" \
+         "$ROOT/sys/class/oplus_mms/pps" \
+         "$ROOT/sys/class/oplus_mms/vooc" \
+         "$ROOT/sys/class/oplus_mms/pd"
+for _mp in ufcs pps vooc pd; do
+    printf '0\n' >"$ROOT/sys/class/oplus_mms/$_mp/item_id"
+    printf '0\n' >"$ROOT/sys/class/oplus_mms/$_mp/data"
+done
+printf '1\n'       >"$ROOT/sys/class/oplus_mms/ufcs/data"
+printf '4000000\n' >"$ROOT/proc/oplus-votable/UFCS_CURR/force_val"
+printf '0\n'       >"$ROOT/proc/oplus-votable/UFCS_CURR/force_active"
+printf '4150000\n' >"$ROOT/sys/class/power_supply/battery/voltage_now"
+printf '70\n'      >"$ROOT/sys/class/power_supply/battery/capacity"
+screen_on
+daemon_start
+sleep 4
+chk "C: capacity=70 不接管 force_active=0" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "0"
+[ ! -f "$BASE/data/run/ufcs.lease" ] && ok "C: capacity=70 无 ufcs.lease" || bad "C: capacity=70 误写 ufcs.lease"
+printf '69\n'      >"$ROOT/sys/class/power_supply/battery/capacity"
+sleep 4
+chk "C: capacity=69 接管 force_active=1" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "1"
+printf '4520000\n' >"$ROOT/sys/class/power_supply/battery/voltage_now"
+sleep 4
+has "C: 超目标 120mV 触发急压 1500mA 日志" "UFCS 逼近红线：端电压 4520mV，票值压到 1500mA" "$BASE/data/log.txt"
+chk "C: 超目标 120mV 票值压至 <=1500000µA" "$([ "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_val")" -le 1500000 ] && echo 1 || echo 0)" "1"
+[ -f "$BASE/data/run/ufcs.lease" ] && ok "C: 急压后仍保留 ufcs.lease" || bad "C: 急压后误释放 ufcs.lease"
+printf '4540000\n' >"$ROOT/sys/class/power_supply/battery/voltage_now"
+sleep 4
+chk "C: ovp_mv-35 温和交还 force_active=0" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "0"
+[ ! -f "$BASE/data/run/ufcs.lease" ] && ok "C: 温和交还清理 ufcs.lease" || bad "C: 温和交还残留 ufcs.lease"
+[ ! -f "$BASE/data/run/ovp.hold" ] && ok "C: 温和交还写 ufcs.cool 不写 ovp.hold" || bad "C: 温和交还误写 ovp.hold"
+chk "C: 温和交还写入 60s 冷却" "$(awk '{print $2}' "$BASE/data/run/ufcs.cool" 2>/dev/null)" "60"
+daemon_stop
 
 echo
 echo "结果：通过 $PASS，失败 $FAIL"

@@ -19,6 +19,7 @@ setup() {
     printf 'Charging\n'         >"$BASE/ps/battery/status"
     printf '4400000\n'          >"$BASE/ps/battery/voltage_now"
     printf '330\n'              >"$BASE/ps/battery/temp"
+    printf '50\n'               >"$BASE/ps/battery/capacity"
     printf '1500\n'             >"$BASE/vot/UFCS_CURR/force_val"
     printf '0\n'                >"$BASE/vot/UFCS_CURR/force_active"
     printf '1500\n'             >"$BASE/vot/PPS_CURR/force_val"
@@ -196,11 +197,13 @@ chk "原票值写回" "$(run 'sd_uf_tick; sd_uf_tick
 
 echo "[6] 控制律：比例步进与边界"
 chk "死区不动"             "$(run 'sd_uf_next 2000 4400; printf %s "$_sd_uf_next"')" "2000"
-chk "低于目标 400mV 升 200" "$(run 'sd_uf_next 2000 4000; printf %s "$_sd_uf_next"')" "2200"
-chk "超压 200mV 降 100"     "$(run 'sd_uf_next 2000 4600; printf %s "$_sd_uf_next"')" "1900"
-chk "升流单步封顶 400"      "$(run 'sd_uf_next 1000 3000; printf %s "$_sd_uf_next"')" "1400"
-chk "降流单步封顶 800"      "$(run 'sd_uf_next 3000 6400; printf %s "$_sd_uf_next"')" "2200"
-chk "下限 1000"             "$(run 'sd_uf_next 1200 6400; printf %s "$_sd_uf_next"')" "1000"
+chk "死区边缘 +50 不动"     "$(run 'sd_uf_next 3000 4350; printf %s "$_sd_uf_next"')" "3000"
+chk "低于目标 400mV 升 100" "$(run 'sd_uf_next 2000 4000; printf %s "$_sd_uf_next"')" "2100"
+chk "超压 100mV 快降 1000"  "$(run 'sd_uf_next 6000 4500; printf %s "$_sd_uf_next"')" "5000"
+chk "超压 200mV 降到下限"   "$(run 'sd_uf_next 2000 4600; printf %s "$_sd_uf_next"')" "800"
+chk "升流单步封顶 200"      "$(run 'sd_uf_next 1000 3000; printf %s "$_sd_uf_next"')" "1200"
+chk "降流单步封顶 3000"     "$(run 'sd_uf_next 5000 6400; printf %s "$_sd_uf_next"')" "2000"
+chk "下限 800"              "$(run 'sd_uf_next 1200 6400; printf %s "$_sd_uf_next"')" "800"
 chk "上限 6000"             "$(run 'sd_uf_next 5900 3000; printf %s "$_sd_uf_next"')" "6000"
 
 echo "[7] 参数边界"
@@ -217,10 +220,10 @@ chk "接管后仍是 µA 量级" "$(run 'sd_uf_tick; v=$(cat "$SD_VOTABLE/UFCS_C
         [ "$v" -gt 100000 ] && echo ua || echo ma')" "ua"
 setup; mms_on ufcs
 printf '7600000\n' >"$BASE/ps/battery/voltage_now"
-chk "双电芯 7600mV 折半 3800mV 升 300mA" "$(run 'sd_uf_tick; sd_uf_tick; cat "$SD_VOTABLE/UFCS_CURR/force_val"')" "1800"
+chk "双电芯 7600mV 折半 3800mV 升 150mA" "$(run 'sd_uf_tick; sd_uf_tick; cat "$SD_VOTABLE/UFCS_CURR/force_val"')" "1650"
 setup; mms_on ufcs
 printf '5500000\n' >"$BASE/ps/battery/voltage_now"
-chk "双电芯低压 5500mV 折半 2750mV 正常升流" "$(run 'sd_uf_tick; sd_uf_tick; cat "$SD_VOTABLE/UFCS_CURR/force_val"')" "1900"
+chk "双电芯低压 5500mV 折半 2750mV 升流封顶 200mA" "$(run 'sd_uf_tick; sd_uf_tick; cat "$SD_VOTABLE/UFCS_CURR/force_val"')" "1700"
 setup; mms_on ufcs
 rm -rf "$BASE/vot/UFCS_CURR"
 mkdir -p "$BASE/vot/UFCS_DISABLE" "$BASE/vot/UFCS_VOL"
@@ -376,6 +379,33 @@ printf '1000000\n' >"$BASE/ps/battery/constant_charge_current_max"
 printf '%s|1000000\n' "$BASE/ps/battery/constant_charge_current_max" >"$BASE/data/run/scr.orig"
 out=$(run 'sd_uf_tick; test -f "$SD_RUN/scr.orig" && echo kept || echo released')
 chk "sd_uf_tick 接管时立即释放亮屏 FCC (清理 scr.orig)" "$out" "released"
+
+echo "[13] v3.1.31 回归：高电量 >=70% 不接管 / 逼近红线急降 1500 与温和交还"
+setup; mms_on ufcs
+printf '70\n' >"$BASE/ps/battery/capacity"
+chk "70% 边界不接管" "$(run 'sd_uf_tick; printf "%s:%s" "$(cat "$SD_VOTABLE/UFCS_CURR/force_active")" "$([ -f "$SD_RUN/ufcs.lease" ] && echo L || echo G)"')" "0:G"
+printf '71\n' >"$BASE/ps/battery/capacity"
+chk "71% 高电量不接管" "$(run 'sd_uf_tick; cat "$SD_VOTABLE/UFCS_CURR/force_active"')" "0"
+printf '69\n' >"$BASE/ps/battery/capacity"
+chk "69% 正常接管" "$(run 'sd_uf_tick; cat "$SD_VOTABLE/UFCS_CURR/force_active"')" "1"
+
+setup; mms_on ufcs
+printf '4000\n' >"$BASE/vot/UFCS_CURR/force_val"
+printf '4150000\n' >"$BASE/ps/battery/voltage_now"
+out_ov=$(run '
+    sd_uf_tick
+    printf "4520000\n" >"$SD_PS/battery/voltage_now"
+    sd_uf_tick
+    v1=$(cat "$SD_VOTABLE/UFCS_CURR/force_val")
+    l1=$([ -f "$SD_RUN/ufcs.lease" ] && echo L || echo G)
+    printf "4540000\n" >"$SD_PS/battery/voltage_now"
+    sd_uf_tick
+    l2=$([ -f "$SD_RUN/ufcs.lease" ] && echo L || echo G)
+    c2=$(awk "{print \$2}" "$SD_RUN/ufcs.cool" 2>/dev/null)
+    h2=$([ -f "$SD_RUN/ovp.hold" ] && echo H || echo N)
+    printf "%s:%s|%s:%s:%s" "$v1" "$l1" "$l2" "${c2:-0}" "$h2"
+')
+chk "超目标 120mV 急压 1500mA 且到 ovp-35 温和交还 (60s 冷却、不写 ovp.hold)" "$out_ov" "1500:L|G:60:N"
 
 rm -rf "$BASE"
 echo

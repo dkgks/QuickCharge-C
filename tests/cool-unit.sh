@@ -852,7 +852,7 @@ setcool 10
 chk "cool=10 且 ok=1 且 |ibat|=4A -> odd" "$(run_qc 'sd_pwr_cause 10; printf "%s" "$_sd_pwr_cause"')" "odd"
 run_cool 1
 chk "odd 态 cool_down 仍严格只读（保持 10）" "$(cool)" "10"
-grep -q '本机该节点语义与预期不同' "$BASE/data/log.txt" 2>/dev/null \
+grep -q '电池电流仍 ≥2.5A，按设计不介入' "$BASE/data/log.txt" 2>/dev/null \
     && ok "odd 态日志记录语义提示" || bad "odd 态缺日志提示"
 
 # sd_xf_hightemp 记录翻转属性名 + sd_dump_env 走 sd_zone_real_v
@@ -876,7 +876,7 @@ SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$MOD \
     sh "$MOD/action.sh" ufcs t 0 >/dev/null 2>&1 || rc_uf0=$?
 chk "action.sh ufcs t 0 拒绝执行" "$([ "$rc_uf0" -ne 0 ] && echo rejected || echo accepted)" "rejected"
 
-echo "[20] v3.1.30 回归：sd_xf_fps 取文件最高帧率 / sd_dump_env 统计去 /data 前缀 mounts"
+echo "[20] v3.1.30/v3.1.31 回归：sd_xf_fps 统一写 144 / sd_dump_env 统计去 /data 前缀 / cool_tick 实时电池温度"
 setup
 cat >"$BASE/fps_120.xml" <<'EOF'
 <Thermal>
@@ -886,8 +886,8 @@ cat >"$BASE/fps_120.xml" <<'EOF'
 </Thermal>
 EOF
 run_qc 'sd_xf_fps "'"$BASE/fps_120.xml"'" "'"$BASE/fps_120.out"'"'
-chk "sd_xf_fps 120/90.5/60 全替换成最高档 120" "$(grep -c 'fps="120"' "$BASE/fps_120.out" 2>/dev/null || true)" "3"
-chk "sd_xf_fps 不越界写 144" "$(grep -c 'fps="144"' "$BASE/fps_120.out" 2>/dev/null || true)" "0"
+chk "sd_xf_fps 120/90.5/60 统一写 144" "$(grep -c 'fps="144"' "$BASE/fps_120.out" 2>/dev/null || true)" "3"
+chk "sd_xf_fps 不再留 120" "$(grep -c 'fps="120"' "$BASE/fps_120.out" 2>/dev/null || true)" "0"
 chk "sd_xf_fps 替换小数 90.5" "$(grep -c 'fps="90.5"' "$BASE/fps_120.out" 2>/dev/null || true)" "0"
 
 cat >"$BASE/fps_165.xml" <<'EOF'
@@ -898,7 +898,7 @@ cat >"$BASE/fps_165.xml" <<'EOF'
 </Thermal>
 EOF
 run_qc 'sd_xf_fps "'"$BASE/fps_165.xml"'" "'"$BASE/fps_165.out"'"'
-chk "sd_xf_fps 165Hz 档保留 165" "$(grep -c 'fps="165"' "$BASE/fps_165.out" 2>/dev/null || echo 0)" "3"
+chk "sd_xf_fps 165Hz 表同样统一写 144" "$(grep -c 'fps="144"' "$BASE/fps_165.out" 2>/dev/null || true)" "3"
 
 cat >"$BASE/fps_none.xml" <<'EOF'
 <Thermal><Item level="1"/></Thermal>
@@ -906,6 +906,12 @@ EOF
 rc_nf=0
 run_qc 'sd_xf_fps "'"$BASE/fps_none.xml"'" "'"$BASE/fps_none.out"'"' || rc_nf=$?
 chk "sd_xf_fps 无 fps 属性返回 0 并原样复制" "$rc_nf:$(cat "$BASE/fps_none.out" 2>/dev/null)" "0:<Thermal><Item level=\"1\"/></Thermal>"
+
+setup; mkdir -p "$BASE/data/run"
+printf 'ok=1 why=ok fmt=none up=10 max=30\n' >"$BASE/data/run/shell.state"
+run_cool 1
+grep -q '壳温已压住但仍被降流（多为电芯 NTC 或系统阶段策略：batt=34℃）' "$BASE/data/log.txt" 2>/dev/null \
+    && ok "thermal 分支在 static 下实时读到 batt=34℃" || bad "thermal 分支未实时读取电池温度"
 
 setup
 cat >"$BASE/mi_env" <<'EOF'

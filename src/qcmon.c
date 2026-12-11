@@ -2274,7 +2274,7 @@ static void cool_tick(void)
         } else if (!strcmp(cause, "low_power")) {
             log_msg("W", "charge", "cool_down=1 = ColorOS 的「仅 10W 充电」开关被打开，与温度无关；关掉它才会恢复");
         } else if (!strcmp(cause, "odd")) {
-            log_msg("I", "charge", "cool_down=%d 但电池电流仍很大，未见限流；本机该节点语义与预期不同，不介入",
+            log_msg("I", "charge", "cool_down=%d 但电池电流仍 ≥2.5A，按设计不介入（避免把正常充电误判成降流）",
                     cur);
         } else if (!strcmp(cause, "thermal")) {
             log_msg("I", "charge", "壳温已压住但仍被降流（多为电芯 NTC 或系统阶段策略：batt=%s℃ spoof=%s）",
@@ -3139,16 +3139,22 @@ static int uf_batt_mv(int *mv)
     return -1;
 }
 
-/* 比例步进：死区 ±80mV，步长 err/2 限幅 [-800, +400]，总量程 [1000, 6000] */
+/* 比例步进：端电压 = OCV + I×R（6A 下 IR 抬升可达 ~300mV）。
+ * 死区 ±50mV，超目标快降（-10 mA/mV，单拍下限 -3000），低于目标温和升流（+0.25 mA/mV，单拍上限 +200），输出限幅 [800, 6000]。 */
 static int uf_next(int ma, int mv)
 {
     int err = g_c.ufcs_mv - mv;
-    if (err >= -80 && err <= 80) return ma;
-    int raw = err / 2;
-    if (raw > 400) raw = 400;
-    if (raw < -800) raw = -800;
+    if (err >= -50 && err <= 50) return ma;
+    int raw;
+    if (err < 0) {
+        raw = err * 10;
+        if (raw < -3000) raw = -3000;
+    } else {
+        raw = err / 4;
+        if (raw > 200) raw = 200;
+    }
     int res = ma + raw;
-    if (res < 1000) res = 1000;
+    if (res < 800) res = 800;
     if (res > 6000) res = 6000;
     return res;
 }
@@ -3302,6 +3308,11 @@ static void uf_release(const char *reason)
 static int uf_engage(const char *proto)
 {
     if (!uf_vusb_ok()) return -1;
+    /* 高电量区间由原厂按阶段收流，强行接管只会顶压或压低实际电流 */
+    {
+        long cap = -1;
+        if (ps_num("capacity", &cap) == 0 && cap >= 70) return 0;
+    }
 
     char node[MAXPATH + 300], fv[MAXPATH + 320], fa[MAXPATH + 320];
     if (uf_locate(proto, node, sizeof node) < 0) return -1;
@@ -3490,6 +3501,31 @@ static void uf_tick(void)
         }
         int mv = 0;
         if (uf_batt_mv(&mv) < 0) return;
+        /* 逼近 OVP 软线时先压到 1500mA 消除 IR 抬升；到 ovp_mv-35 主动交还 + 60s 冷却（不写 ovp.hold）。 */
+        {
+            int warn = g_c.ovp_mv;
+            if (warn < 4300 || warn > 4650) warn = OVP_WARN_DEF;
+            if (mv >= warn - 35) {
+                char msg[64];
+                snprintf(msg, sizeof msg, "端电压 %dmV 逼近红线", mv);
+                uf_release(msg);
+                uf_cool(60);
+                return;
+            }
+            if (mv >= g_c.ufcs_mv + 120 && g_uf_ma > 1500) {
+                g_uf_ma = 1500;
+                if (uf_put(node, g_uf_ma, g_uf_ua) == 0) {
+                    g_uf_clamp = 0;
+                    char sb[64];
+                    snprintf(sb, sizeof sb, "%s %d %d\n", proto, g_uf_ma, mv);
+                    write_str(g_uf_state, sb);
+                    log_msg("I", "charge", "UFCS 逼近红线：端电压 %dmV，票值压到 1500mA", mv);
+                    return;
+                }
+                uf_release("票值写不进");
+                return;
+            }
+        }
         int nxt = uf_next(g_uf_ma, mv);
         if (nxt != g_uf_ma) {
             if (uf_put(node, nxt, g_uf_ua) < 0) { uf_release("票值写不进"); return; }
