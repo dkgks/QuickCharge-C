@@ -1478,6 +1478,19 @@ chk "C: ovp_mv-35 温和交还 force_active=0" "$(val "$ROOT/proc/oplus-votable/
 chk "C: 温和交还写入 60s 冷却" "$(awk '{print $2}' "$BASE/data/run/ufcs.cool" 2>/dev/null)" "60"
 daemon_stop
 
+# ============================================================ 36. v3.1.32 C 侧回归
+echo "[36] v3.1.32 C 侧回归：Charging -> Full 快照标签为 充满"
+setup
+state charge 30
+printf 'Charging\n' >"$ROOT/sys/class/power_supply/battery/status"
+daemon_start
+sleep 3
+printf 'Full\n' >"$ROOT/sys/class/power_supply/battery/status"
+sleep 3
+has "C: status=Full 日志标签为充满" "\\[chg\\] 充满 " "$BASE/data/log.txt"
+nhas "C: status=Full 不再误记为插电" "\\[chg\\] 插电 .*status=Full" "$BASE/data/log.txt"
+daemon_stop
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

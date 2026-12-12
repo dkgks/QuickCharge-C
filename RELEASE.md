@@ -1,21 +1,21 @@
-# Quick Charge v3.1.31-c (Native C)
+# Quick Charge v3.1.32-c (Native C)
 
-同步上游 `XiaohaoQvQ/QuickCharge-C` `3.3.18-c`–`3.3.22-c` 关键修复至 `qcmon` 原生守护进程与共享配置脚本，修复 120Hz 帧率表适配、公有 UFCS/PPS 接管末端电压过冲及诊断日志细节（`versionCode: 3013100`）。
+修复真机启动脚本阶段由异常 sysfs 节点触发的 `tr` 满核卡死问题，同步完善同次开机日志保护、软链配置目录去重及 `qcmon` 满电快照标签（`versionCode: 3013200`）。
 
 ## 主要变更
 
-- **帧率表改写恢复统一 `144`（源自 `v3.2.45`）**：
-  - 共享脚本 `sd_xf_fps` 恢复将 `thermallevel_to_fps.xml` 中的 `fps` 属性统一写入 `144`，避免部分 120Hz 机型因显式写 `120` 而回落锁 60fps。
-- **UFCS / PPS 闭环控制律与高电量/红线前温和交还（源自 `3.3.18-c` / `3.3.19-c`）**：
-  - `qcmon.c` `uf_next` 死区收窄至 `±50mV`，超压降流 `-10 mA/mV`（单拍最多 `-3000mA`），升流 `+0.25 mA/mV`（单拍上限 `+200mA`），下限 `800mA`。
-  - `uf_engage` 在电量 `≥70%` 时不接管，顺应原厂末段收流；`uf_tick` 在端电压 `≥ ufcs_mv + 120mV` 时直接压票至 `1500mA`，逼近 `ovp_mv - 35mV` 时主动撤票并进入 60 秒冷却（不写 `ovp.hold` 锁死至拔线）。
-  - 继续保留 `ufcs_t` 有界安全熔断（`36–55℃`，默认 `42℃`）与对原厂私有协议阶梯的兼容性。
-- **只读诊断日志同步（源自 `3.3.22-c`）**：
-  - `qcmon.c` `cool_tick` 与共享脚本 `sd_cool_tick` 同步 `odd` 节点日志文案，并在 Shell 侧补齐 `thermal` 归因实时电池温度读取。
-- **测试覆盖**：更新 `tests/cool-unit.sh`、`tests/ufcs-unit.sh` 与 `tests/c-test.sh`（新增 `[35]` C 侧回归用例），经 ARM64 交叉编译与完整 CI 验证。
+- **根治共享脚本 `sd_read1` 触发 `tr` 满核死循环**：
+  - 移除 `sd_read1` 中在 `[ -s "$1" ]` 为真时直接 `tr -d ' \t\r\n' <"$1"` 读取 sysfs 节点的兜底分支，改用纯 shell 有界 `while IFS= read -r` 读取，避免 `normal_current_now` 等读取报错的 sysfs 节点把 `tr` 拉入 100% CPU 空转并阻塞 `service.sh`。
+- **同次开机重跑 `post-fs-data.sh` 保留已有日志**：
+  - `post-fs-data.sh` 增加 `sd_log_is_current` 判定，同次开机（`boot_id` 未变）重跑启动阶段不再误清空 `log.txt` 与 `log.old.txt`。
+- **配置扫描软链目录去重**：
+  - `sd_build_overrides` 通过 `pwd -P` 解析真实目录并跳过重复路径，避免 `/system/vendor/etc` 与 `/vendor/etc` 同指向同一目录导致重复生成与「部分挂载」误报。
+- **满电状态日志标签修正**：
+  - `qcmon.c` `chg_snapshot` 与共享脚本 `sd_chg_snapshot` 在状态切至 `Full` 时统一输出「充满」标签，不再显示为「插电」。
+- **测试覆盖**：`tests/cool-unit.sh` 新增 `[21]` 组回归断言，`tests/c-test.sh` 新增 `[36]` 组 C 侧回归断言，经 ARM64 交叉编译与完整 CI 验证。
 
 ## 发布产物
 
-- `QuickCharge-v3.1.31-c.zip`：内置 ARM64 `bin/qcmon` 的完整可刷入模块包
+- `QuickCharge-v3.1.32-c.zip`：内置 ARM64 `bin/qcmon` 的完整可刷入模块包
 - `update.json`：模块在线更新元数据
 - `RELEASE.md`：本版本更新说明

@@ -1216,20 +1216,18 @@ sd_batt_status_v() {
 sd_batt_status() { sd_batt_status_v; printf '%s' "$_sd_rv"; }
 
 sd_read1() {
-    local v=""
+    local v="" _n=0
     [ -e "$1" ] || return 1
-    # 热路径：read 是 shell 内建，不像 $(tr ...) 那样每次 fork 一个进程。
-    # 每轮要读几十个节点，这一处省掉的 fork 占守护总开销的八成以上。
-    IFS= read -r v <"$1" 2>/dev/null || :
-    v=${v%"$SD_CR"}
-    # 极少数节点没有换行结尾，read 会返回非 0 但仍赋值，所以按内容判断；
-    # 真读到空内容时再用 tr 兜底（不常见，且只在异常节点上发生）。
-    if [ -z "$v" ] && [ -s "$1" ]; then
-        v=$(tr -d ' \t\r\n' <"$1" 2>/dev/null) || return 1
-    fi
-    # 去两端空白，纯参数展开，不 fork
-    while :; do case "$v" in " "*|"	"*) v=${v#?} ;; *) break ;; esac; done
-    while :; do case "$v" in *" "|*"	") v=${v%?} ;; *) break ;; esac; done
+    # 热路径：纯 shell read，绝不用 tr 直接重定向读 sysfs/proc 节点——
+    # sysfs stat 大小恒为 4096（[ -s ] 永真），节点 read() 报错时部分 Android toybox tr 会死循环吃满单核 CPU。
+    while IFS= read -r v || [ -n "$v" ]; do
+        v=${v%"$SD_CR"}
+        while :; do case "$v" in " "*|"	"*) v=${v#?} ;; *) break ;; esac; done
+        while :; do case "$v" in *" "|*"	") v=${v%?} ;; *) break ;; esac; done
+        [ -n "$v" ] && break
+        _n=$((_n + 1))
+        [ "$_n" -ge 4 ] && break
+    done <"$1" 2>/dev/null
     [ -n "$v" ] || return 1
     _sd_rv=$v
     return 0
@@ -2894,7 +2892,7 @@ sd_ovr_file_count() {
 }
 
 sd_build_overrides() {
-    local fp base f rel lf ok skip fail same _fc
+    local fp base f rel lf ok skip fail same _fc _seen_real _real
     fp=$(sd_fingerprint)
 
     # 用户用 `action.sh overrides off` 关掉配置改写时，一个文件也不生成。
@@ -2923,8 +2921,14 @@ sd_build_overrides() {
     mkdir -p "$SD_OVERRIDES" "$SD_RUN" 2>/dev/null
 
     lf="$SD_RUN/ovr.list"
+    _seen_real=""
     for base in $SD_CFG_DIRS; do
         [ -d "$base" ] || continue
+        _real=$(cd "$base" 2>/dev/null && pwd -P 2>/dev/null) || _real=$base
+        case " $_seen_real " in
+            *" $_real "*) continue ;;
+        esac
+        _seen_real="$_seen_real $_real"
         # 用文件重定向而不是管道：管道会让 while 落进子 shell，计数全丢。
         find "$base" -maxdepth 2 -type f \( \
             -name 'sys_high_temp_protect_*.xml' -o \
@@ -5543,7 +5547,9 @@ sd_chg_snapshot() {
         why=首帧                      # 开启日志后第一帧必须是完整现场，否则要看历史得等下一次变化
     elif [ "$st" != "$_sd_chg_last_st" ]; then
         _sd_chg_last_st=$st
-        if [ "$charging" = 1 ]; then why=插电; else why=停充; fi
+        if [ "$st" = Full ]; then why=充满
+        elif [ "$charging" = 1 ]; then why=插电
+        else why=停充; fi
     fi
     _sd_chg_last_st=$st
 

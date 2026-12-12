@@ -928,6 +928,71 @@ out=$(run_qc '
 ')
 chk "sd_dump_env 识别去 /data 前缀正确统计 mounts=2" "$out" "mounts=2"
 
+echo "[21] v3.1.32 回归：sd_read1 禁用 tr / post-fs-data 同次开机保日志 / sd_build_overrides 软链去重 / Full 充满标签"
+chk "sd_read1 不再使用 tr -d 兜底" \
+    "$(awk '/^sd_read1\(\)/,/^}/' "$MOD/lib/qc.sh" | grep -c 'tr -d' || true)" "0"
+
+setup
+printf '34000\n' >"$BASE/r_norm"
+printf '35000' >"$BASE/r_no_nl"
+printf '\n  36000 \r\n' >"$BASE/r_blank"
+: >"$BASE/r_empty"
+out_r=$(run_qc '
+    sd_read1 "'"$BASE/r_norm"'" && printf "%s:" "$_sd_rv" || printf "E:"
+    sd_read1 "'"$BASE/r_no_nl"'" && printf "%s:" "$_sd_rv" || printf "E:"
+    sd_read1 "'"$BASE/r_blank"'" && printf "%s:" "$_sd_rv" || printf "E:"
+    sd_read1 "'"$BASE/r_empty"'" && printf "OK" || printf "EMPTY"
+')
+chk "sd_read1 纯 shell read 兼容正常/无换行/首行空白/空文件" "$out_r" "34000:35000:36000:EMPTY"
+
+chk "post-fs-data.sh 使用 sd_log_is_current 保护同次开机日志" \
+    "$(grep -c 'sd_log_is_current' "$MOD/post-fs-data.sh" 2>/dev/null || true)" "1"
+setup; mkdir -p "$BASE/data_pfs"
+cat >"$BASE/data_pfs/state.conf" <<'EOF'
+overrides_off=1
+log_level=2
+EOF
+printf 'KEEP_SAME_BOOT\n' >"$BASE/data_pfs/log.txt"
+run_qc 'printf "up=%s boot=%s\n" "$(qc_up)" "$(qc_boot_id)" >"'"$BASE/data_pfs/log.up"'"'
+SD_DATA=$BASE/data_pfs SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
+SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_SHELL_TEMP=$ROOT/proc/shell-temp \
+SD_ZONE_GLOB="$ROOT/zones/thermal_zone*" SD_MODDIR=$MOD MODDIR=$MOD \
+    sh "$MOD/post-fs-data.sh" >/dev/null 2>&1 || true
+grep -q 'KEEP_SAME_BOOT' "$BASE/data_pfs/log.txt" 2>/dev/null \
+    && ok "post-fs-data 同次开机保留已有 log.txt" || bad "post-fs-data 同次开机误清空 log.txt"
+printf 'KEEP_OLD_BOOT\n' >"$BASE/data_pfs/log.txt"
+printf 'up=1 boot=00000000-0000-0000-0000-000000000000\n' >"$BASE/data_pfs/log.up"
+SD_DATA=$BASE/data_pfs SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
+SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_SHELL_TEMP=$ROOT/proc/shell-temp \
+SD_ZONE_GLOB="$ROOT/zones/thermal_zone*" SD_MODDIR=$MOD MODDIR=$MOD \
+    sh "$MOD/post-fs-data.sh" >/dev/null 2>&1 || true
+grep -q 'KEEP_OLD_BOOT' "$BASE/data_pfs/log.txt" 2>/dev/null \
+    && bad "post-fs-data 跨开机未清空旧日志" || ok "post-fs-data 跨开机正常清空旧日志"
+
+setup; mkdir -p "$BASE/v_etc/display"
+printf '<Thermal><Item fps="120"/></Thermal>\n' >"$BASE/v_etc/display/thermallevel_to_fps.xml"
+ln -sfn "$BASE/v_etc" "$BASE/sv_etc"
+out_ov=$(run_qc '
+    SD_CFG_DIRS="'"$BASE/v_etc"' '"$BASE/sv_etc"'"
+    SD_OVERRIDES="'"$BASE/ovr"'"
+    SD_BACKUP="'"$BASE/bak"'"
+    SD_BUILT="'"$BASE/built"'"
+    sd_build_overrides
+    sd_ovr_file_count
+')
+chk "sd_build_overrides 软链目录去重只生成 1 份覆盖文件" "$out_ov" "1"
+
+setup
+printf '9000000\n' >"$ROOT/ps/usb/voltage_now" 2>/dev/null || { mkdir -p "$ROOT/ps/usb"; printf '9000000\n' >"$ROOT/ps/usb/voltage_now"; }
+run_qc '
+    sd_chg_snapshot 1
+    printf "Full\n" >"$SD_PS/battery/status"
+    sd_chg_snapshot 1
+'
+grep -q '充满 ' "$BASE/data/log.txt" 2>/dev/null \
+    && ! grep -q '插电 .*status=Full' "$BASE/data/log.txt" 2>/dev/null \
+    && ok "sd_chg_snapshot Charging->Full 记录「充满」" || bad "sd_chg_snapshot Full 标签异常"
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

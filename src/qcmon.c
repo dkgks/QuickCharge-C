@@ -3598,7 +3598,12 @@ static void chg_snapshot(int charging)
     const char *why = g_chg_key[0] ? "变化" : "首帧";
     if (strcmp(g_chg_last_st, st)) {
         snprintf(g_chg_last_st, sizeof g_chg_last_st, "%s", st);
-        why = g_chg_key[0] ? (charging ? "插电" : "停充") : "首帧";
+        if (g_chg_key[0]) {
+            if (!strcmp(st, "Full")) why = "充满";
+            else why = charging ? "插电" : "停充";
+        } else {
+            why = "首帧";
+        }
     }
 
     if (!strcmp(key, g_chg_key)) {

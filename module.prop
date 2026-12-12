@@ -1,7 +1,7 @@
 id=quickcharge
 name=Quick Charge
-version=3.1.31-c
-versionCode=3013100
+version=3.1.32-c
+versionCode=3013200
 channel=c
 author=Xiaohao
 updateJson=https://github.com/dkgks/QuickCharge-C/releases/latest/download/update.json

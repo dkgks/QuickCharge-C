@@ -42,7 +42,11 @@ _QC_DATA="$SD_DATA"
 export SD_PHASE=post-fs-data
 
 qc_phase boot
-sd_log_reset
+if [ -f "$SD_LOG" ] && sd_log_is_current; then
+    : # 同次开机内重跑 post-fs-data（如软重启/热重载）：保留本次开机已有日志
+else
+    sd_log_reset
+fi
 rm -f "$SD_RUN/hb" "$SD_RUN/sensor" "$SD_RUN/shell.fmt" 2>/dev/null
 sd_state_load
 printf '%s\n' "$MODDIR" 2>/dev/null >"$SD_DATA/moddir"
