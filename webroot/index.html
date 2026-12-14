@@ -747,6 +747,12 @@
       line-height: 1.15;
     }
 
+    .metric-val.dual-cell {
+      font-size: 14.5px;
+      letter-spacing: -0.02em;
+      white-space: nowrap;
+    }
+
     .metric-val.temp-warm {
       color: var(--temp-val-color);
     }
@@ -3605,9 +3611,12 @@
       var w = metricNumber(d && d.w);
       var ma = metricNumber(d && d.ma);
       var mv = metricNumber(d && d.mv);
+      var v1 = metricNumber(d && d.v1);
+      var v2 = metricNumber(d && d.v2);
       var vusb = metricNumber(d && d.vusb);
       var t = metricNumber(d && (d.temp !== undefined ? d.temp : d.batt));
       var cap = metricNumber(d && d.cap);
+      var isChg = (d && (d.status === "Charging" || d.status === "Full"));
 
       if (!d || (w === null && t === null && ma === null)) {
         addCls($("telemetry"), "stale");
@@ -3628,23 +3637,49 @@
 
       // Battery Voltage & Input Subline
       var cells = metricNumber(d.cells) || 1;
-      var cellV = null;
-      if (mv !== null && mv > 0) {
-        cellV = (cells === 2 && mv >= 6000) ? (mv / 2000) : (mv / 1000);
-        $("mvVal").textContent = cellV.toFixed(2) + " V";
+      var mvEl = $("mvVal");
+      if (cells === 2) {
+        var cv1 = null, cv2 = null;
+        if (v1 !== null && v1 >= 2500 && v2 !== null && v2 >= 2500) {
+          cv1 = v1 / 1000;
+          cv2 = v2 / 1000;
+        } else if (mv !== null && mv > 0) {
+          var half = (mv >= 6000) ? (mv / 2000) : (mv / 1000);
+          cv1 = half;
+          cv2 = half;
+        }
+        if (cv1 !== null && cv2 !== null) {
+          addCls(mvEl, "dual-cell");
+          mvEl.textContent = cv1.toFixed(2) + " / " + cv2.toFixed(2) + "V";
+        } else {
+          delCls(mvEl, "dual-cell");
+          mvEl.textContent = "—";
+        }
       } else {
-        $("mvVal").textContent = "—";
+        delCls(mvEl, "dual-cell");
+        if (mv !== null && mv > 0) {
+          var cellV = (mv >= 6000) ? (mv / 2000) : (mv / 1000);
+          mvEl.textContent = cellV.toFixed(2) + " V";
+        } else {
+          mvEl.textContent = "—";
+        }
       }
       var subParts = [];
-      if (vusb !== null && vusb >= 1000) {
+      if (isChg && vusb !== null && vusb >= 3500) {
         subParts.push((vusb >= 100000 ? vusb / 1e6 : vusb / 1000).toFixed(2) + "V");
-      } else if (mv !== null && mv > 0 && cells === 2) {
-        subParts.push((mv / 1000).toFixed(2) + "V");
       }
       if (ma !== null) {
-        subParts.push((Math.abs(ma) / 1000).toFixed(2) + "A");
+        var ampStr = (Math.abs(ma) / 1000).toFixed(2) + "A";
+        if (isChg && subParts.length) {
+          subParts.push(ampStr);
+        } else {
+          var stPrefix = d.status === "Discharging" ? "放电 "
+            : d.status === "Not charging" ? "待机 "
+            : isChg ? "充电 " : "";
+          subParts.push(stPrefix + ampStr);
+        }
       }
-      $("mvSub").textContent = subParts.length ? subParts.join(" · ") : "实测读数";
+      $("mvSub").textContent = subParts.length ? subParts.join(" · ") : (isChg ? "充电中" : "实测读数");
 
       // Battery Temp
       $("ptemp").textContent = t === null ? "—" : (t.toFixed ? t.toFixed(1) : t) + " ℃";

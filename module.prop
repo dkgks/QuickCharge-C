@@ -1,7 +1,7 @@
 id=quickcharge
 name=Quick Charge
-version=4.0.0-c
-versionCode=4000000
+version=4.0.1-c
+versionCode=4000100
 channel=c
 author=Xiaohao（dkgks修改版）
 updateJson=https://github.com/dkgks/QuickCharge-C/releases/latest/download/update.json

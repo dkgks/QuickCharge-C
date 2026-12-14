@@ -1,6 +1,6 @@
 {
-  "version": "4.0.0-c",
-  "versionCode": 4000000,
-  "zipUrl": "https://github.com/dkgks/QuickCharge-C/releases/download/4.0.0-c/QuickCharge-v4.0.0-c.zip",
+  "version": "4.0.1-c",
+  "versionCode": 4000100,
+  "zipUrl": "https://github.com/dkgks/QuickCharge-C/releases/download/4.0.1-c/QuickCharge-v4.0.1-c.zip",
   "changelog": "https://github.com/dkgks/QuickCharge-C/releases/latest/download/RELEASE.md"
 }

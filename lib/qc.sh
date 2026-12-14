@@ -6326,7 +6326,7 @@ sd_power_median() {
 
 sd_power_json() {
     local c="" mv="" w="" st cap t ma="" src=ps cells=1 babs scale
-    local v0 v1 bv pv vv ma_raw="" w_raw="" pw_code=0
+    local v0 v1 bv pv vv ma_raw="" w_raw="" pw_code=0 c1="" c2=""
     [ "$_sd_st_loaded" = 1 ] || sd_state_load
 
     st=""
@@ -6337,6 +6337,12 @@ sd_power_json() {
     sd_batt_temp_v && t=$_sd_rv
 
     sd_bcc_parse
+    if [ "$_sd_cell_ok" = 1 ]; then
+        case "$_sd_cell_v0" in ''|*[!0-9]*) ;; *)
+            [ "$_sd_cell_v0" -ge 2500 ] && [ "$_sd_cell_v0" -le 5000 ] && c1=$_sd_cell_v0 ;; esac
+        case "$_sd_cell_v1" in ''|*[!0-9]*) ;; *)
+            [ "$_sd_cell_v1" -ge 2500 ] && [ "$_sd_cell_v1" -le 5000 ] && c2=$_sd_cell_v1 ;; esac
+    fi
     src=ps
     # BCC 第 9 段可能是噪声（-1~-5mA），与日志同一口径：≥50mA 才认。
     if [ "$_sd_cell_ok" = 1 ] && [ -n "$_sd_cell_ma" ]; then
@@ -6449,16 +6455,19 @@ sd_power_json() {
     fi
 
     local vusb="" _p_cool=-1 _p_why="" _vp=""
-    for _vp in "$SD_OPLUS_USB/voltage_now" "$SD_PS/usb/voltage_now"; do
-        [ -e "$_vp" ] || continue
-        sd_read1 "$_vp" || continue
-        sd_uv_norm "$_sd_rv" || continue
-        case "$_sd_rv" in ''|*[!0-9]*) continue ;; esac
-        if [ "$_sd_rv" -ge 1000000 ]; then
-            vusb=$((_sd_rv / 1000))
-            break
-        fi
-    done
+    case "$st" in
+        *Charging*|Full)
+            for _vp in "$SD_OPLUS_USB/voltage_now" "$SD_PS/usb/voltage_now"; do
+                [ -e "$_vp" ] || continue
+                sd_read1 "$_vp" || continue
+                sd_uv_norm "$_sd_rv" || continue
+                case "$_sd_rv" in ''|*[!0-9]*) continue ;; esac
+                if [ "$_sd_rv" -ge 3500000 ]; then
+                    vusb=$((_sd_rv / 1000))
+                    break
+                fi
+            done ;;
+    esac
 
     if sd_cool_node && sd_read1 "$SD_COOL_NODE"; then
         case "$_sd_rv" in ''|*[!0-9]*) _p_cool=-1 ;; *) _p_cool=$_sd_rv ;; esac
@@ -6470,10 +6479,10 @@ sd_power_json() {
     case "$_p_why" in *\"*|*\\*|*"$SD_CR"*|*"
 "*) _p_why=$(printf '%s' "$_p_why" | tr -d '"\\\r\n') ;; esac
 
-    printf '{"ma":%s,"mv":%s,"w":%s,"wr":%s,"status":"%s","cap":%s,"temp":%s,"cells":%s,"cells_src":"%s","src":"%s","plat":"%s","vusb":%s,"proto":"%s","proto_why":"%s","cool":%s}\n' \
+    printf '{"ma":%s,"mv":%s,"w":%s,"wr":%s,"status":"%s","cap":%s,"temp":%s,"cells":%s,"cells_src":"%s","src":"%s","plat":"%s","vusb":%s,"proto":"%s","proto_why":"%s","cool":%s,"v1":%s,"v2":%s}\n' \
         "${ma:-null}" "${mv:-null}" "${w:-null}" "${w_raw:-null}" "${st:-Unknown}" "${cap:-null}" "${t:-null}" \
         "$cells" "${_sd_cell_src:-default}" "$src" "$_sd_plat" \
-        "${vusb:-null}" "${_sd_proto:-unknown}" "$_p_why" "$_p_cool"
+        "${vusb:-null}" "${_sd_proto:-unknown}" "$_p_why" "$_p_cool" "${c1:-null}" "${c2:-null}"
 }
 
 SD_DESC_LAST="$SD_RUN/desc.last"

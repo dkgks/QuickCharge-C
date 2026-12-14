@@ -1274,6 +1274,47 @@ for _forbid in '降流解锁' 'coolOn' 'boostOn' 'qun.qq.com' 'coolapk.com'; do
     fi
 done
 
+echo "[24] v4.0.1 回归：双电芯分别输出 v1/v2 与仅充电态上报 vusb"
+setup
+mkdir -p "$BASE/mod" "$ROOT/oplus/usb"
+ln -sfn "$MOD/lib" "$BASE/mod/lib"
+printf 'Discharging\n' >"$ROOT/ps/battery/status"
+printf '8430000\n' >"$ROOT/ps/battery/voltage_now"
+printf -- '-180000\n' >"$ROOT/ps/battery/current_now"
+printf '3000\n' >"$ROOT/oplus/usb/voltage_now"
+printf '1,2,3,4,5,6,4220,8,-20,10,11,4210,13,14,15,16,17,18,19\n' >"$ROOT/oplus/battery/bcc_parms"
+p401_dis=$(SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
+    SD_OPLUS_USB=$ROOT/oplus/usb SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$BASE/mod \
+    sh "$MOD/action.sh" power 2>/dev/null)
+if _json_chk "$p401_dis" \
+    'd["vusb"] is None and d["v1"]==4220 and d["v2"]==4210 and d["cells"]==2' \
+    'd.vusb===null && d.v1===4220 && d.v2===4210 && d.cells===2' \
+    '"vusb":null,.*"v1":4220,"v2":4210'; then
+    ok "Discharging 时屏蔽 usb 3000uV 噪声(vusb=null)且低电流仍输出双电芯 v1=4220,v2=4210"
+else
+    bad "Discharging 双电芯/vusb 校验失败: $p401_dis"
+fi
+
+printf 'Charging\n' >"$ROOT/ps/battery/status"
+printf '9140000\n' >"$ROOT/oplus/usb/voltage_now"
+printf '1,2,3,4,5,6,4320,8,5560,10,11,4310,13,14,15,16,17,18,19\n' >"$ROOT/oplus/battery/bcc_parms"
+p401_chg=$(SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
+    SD_OPLUS_USB=$ROOT/oplus/usb SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$BASE/mod \
+    sh "$MOD/action.sh" power 2>/dev/null)
+if _json_chk "$p401_chg" \
+    'd["vusb"]==9140 and d["v1"]==4320 and d["v2"]==4310 and d["cells"]==2' \
+    'd.vusb===9140 && d.v1===4320 && d.v2===4310 && d.cells===2' \
+    '"vusb":9140,.*"v1":4320,"v2":4310'; then
+    ok "Charging 时正常返回 vusb=9140 与双电芯 v1=4320,v2=4310"
+else
+    bad "Charging 双电芯/vusb 校验失败: $p401_chg"
+fi
+
+grep -qF 'dual-cell' "$MOD/webroot/index.html" 2>/dev/null \
+    && grep -qF 'isChg && vusb !== null && vusb >= 3500' "$MOD/webroot/index.html" 2>/dev/null \
+    && ok "webroot/index.html 含双电芯显示与仅充电显示输入电压逻辑" \
+    || bad "webroot/index.html 缺双电芯或 vusb 仅充电门控逻辑"
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]
