@@ -80,6 +80,8 @@ typedef struct {
     int core_temp;
     int noncore_temp;
     int batt_spoof;      /* 0=off */
+    int batt_stop;       /* 36-50，默认 44（手动电池伪装真温熔断线，禁 0） */
+    int batt_stop_chg;   /* 36-50，默认 40（充电自动电池伪装真温熔断线，禁 0） */
     int tick;
     int chg_unlock;       /* 1=压 0 解除 HAL 阶梯限流 */
     int log_level;
@@ -90,7 +92,7 @@ typedef struct {
     int hot_cutoff;      /* 0=off, 42-55 */
     int ufcs_auto;       /* 1=auto(default), 0=off */
     int ufcs_mv;         /* 4000-4600 */
-    int ufcs_t;          /* 36-60 */
+    int ufcs_t;          /* 36-55 */
     int ovp_guard;       /* 1=电压红线开启 */
     int ovp_mv;          /* 软线阈值，单芯 mV (4300-4650) */
 } conf_t;
@@ -164,6 +166,9 @@ static int g_batt_sp_on = 0;
 static int g_batt_sp_last = 0;
 static int g_charge_batt_sp = 0;
 static int g_charge_batt_hot = 0;
+static int g_batt_sp_hot = 0;
+static int g_charge_batt_unreadable = 0;
+static int g_batt_sp_unreadable = 0;
 
 /* 亮屏快充 */
 static int g_scr_on = 0;
@@ -345,6 +350,8 @@ static void conf_defaults(void)
     snprintf(g_c.hz, sizeof g_c.hz, "off");
     snprintf(g_c.cells_mode, sizeof g_c.cells_mode, "auto");
     g_c.shell_temp = 30;   /* 与 shell 侧 sd_shell_target 的缺省一致 */
+    g_c.batt_stop = 44;
+    g_c.batt_stop_chg = 40;
     g_c.tick = 15;
     g_c.chg_unlock = 0;
     /* 默认详细级（与两态开关对齐）：0 仅留 E，2 开启详细日志 */
@@ -390,6 +397,8 @@ static void conf_load(void)
         else if (!strcmp(k, "core_temp")) g_c.core_temp = parse_i(v, 0);
         else if (!strcmp(k, "noncore_temp")) g_c.noncore_temp = parse_i(v, 0);
         else if (!strcmp(k, "batt_spoof")) g_c.batt_spoof = parse_i(v, 0);
+        else if (!strcmp(k, "batt_stop")) g_c.batt_stop = parse_i(v, 44);
+        else if (!strcmp(k, "batt_stop_chg")) g_c.batt_stop_chg = parse_i(v, 40);
         else if (!strcmp(k, "tick")) g_c.tick = parse_i(v, 15);
         else if (!strcmp(k, "chg_unlock")) g_c.chg_unlock = parse_i(v, 0);
         else if (!strcmp(k, "log_level")) g_c.log_level = parse_i(v, 2);
@@ -409,11 +418,13 @@ static void conf_load(void)
     /* 与 shell 版 _sd_clamp 的兜底值保持一致 */
     if (g_c.tick < 5 || g_c.tick > 300) g_c.tick = 15;
     if (g_c.shell_temp < 20 || g_c.shell_temp > 33) g_c.shell_temp = 30;
+    if (g_c.batt_stop < 36 || g_c.batt_stop > 50) g_c.batt_stop = 44;
+    if (g_c.batt_stop_chg < 36 || g_c.batt_stop_chg > 50) g_c.batt_stop_chg = 40;
     g_c.log_level = (g_c.log_level == 0) ? 0 : 2;
     if (g_c.hot_cutoff && (g_c.hot_cutoff < 42 || g_c.hot_cutoff > 55)) g_c.hot_cutoff = 0;
     g_c.ufcs_auto = (g_c.ufcs_auto == 0) ? 0 : 1;
     if (g_c.ufcs_mv < 4000 || g_c.ufcs_mv > 4600) g_c.ufcs_mv = 4400;
-    if (g_c.ufcs_t < 36 || g_c.ufcs_t > 60) g_c.ufcs_t = 42;
+    if (g_c.ufcs_t < 36 || g_c.ufcs_t > 55) g_c.ufcs_t = 42;
     g_c.ovp_guard = (g_c.ovp_guard == 0) ? 0 : 1;
     if (g_c.ovp_mv < 4300 || g_c.ovp_mv > 4650) g_c.ovp_mv = OVP_WARN_DEF;
     if (g_c.temp_mode[0] == 0) snprintf(g_c.temp_mode, sizeof g_c.temp_mode, "off");
@@ -717,7 +728,7 @@ static int batt_status(char *out, size_t n)
     return -1;
 }
 
-/* 与 sd_batt_temp_v 一致：四个 temp 节点，再退到 uevent 的 TEMP= */
+/* 与 sd_batt_temp_v 一致：四个 temp 节点，再退到 uevent 的 POWER_SUPPLY_TEMP= / TEMP= */
 static int batt_temp_ps(void)
 {
     char b[128], p[MAXPATH + 96];
@@ -732,8 +743,13 @@ static int batt_temp_ps(void)
         FILE *f = fopen(p, "r");
         if (!f) continue;
         while (fgets(b, sizeof b, f)) {
-            if (!strncmp(b, "TEMP=", 5)) {
-                int v = temp_norm(b + 5);
+            char *e = b + strlen(b);
+            while (e > b && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+            const char *val = NULL;
+            if (!strncmp(b, "POWER_SUPPLY_TEMP=", 18)) val = b + 18;
+            else if (!strncmp(b, "TEMP=", 5)) val = b + 5;
+            if (val) {
+                int v = temp_norm(val);
                 if (v >= 10 && v <= 120) { fclose(f); return v; }
             }
         }
@@ -3950,6 +3966,14 @@ static void screen_tick(void)
 
 /* ------------------------------------------------------------------ 电池伪装 */
 
+static int batt_sp_mounted(void)
+{
+    if (g_batt_sp_on || g_charge_batt_sp || g_spoof_ok[SC_BATT]) return 1;
+    char bl[320];
+    snprintf(bl, sizeof bl, "%s/spoof.batt.list", g_run);
+    return access(bl, F_OK) == 0;
+}
+
 static void batt_sp_off(void)
 {
     spoof_clear_scope(SC_BATT);
@@ -3960,33 +3984,61 @@ static void batt_sp_off(void)
 
 static void charge_batt_spoof(void)
 {
-    if (strcmp(g_c.temp_mode, "charge") || g_c.batt_spoof > 0) return;
+    if (strcmp(g_c.temp_mode, "charge") || g_c.batt_spoof > 0) {
+        g_charge_batt_hot = 0;
+        g_charge_batt_unreadable = 0;
+        return;
+    }
+
+    int stop = g_c.batt_stop_chg;
+    if (stop < 36 || stop > 50) stop = 40;
 
     int real = batt_temp_ps();
-    if (real < 10) return;
+    if (real < 10) {
+        int was_on = batt_sp_mounted();
+        if (was_on) batt_sp_off();
+        if (!g_charge_batt_unreadable) {
+            g_charge_batt_unreadable = 1;
+            if (was_on)
+                log_msg("W", "thermal",
+                        "充电电池伪装：电池真实温度不可读，已撤销电池伪装");
+        }
+        return;
+    }
+    g_charge_batt_unreadable = 0;
 
     if (g_charge_batt_hot) {
-        if (real <= 39) {
+        if (real <= stop - 3) {
             g_charge_batt_hot = 0;
+            log_msg("I", "thermal",
+                    "充电电池伪装恢复：真实 %d℃ ≤ %d℃", real, stop - 3);
         } else {
-            if (g_charge_batt_sp) { batt_sp_off(); g_charge_batt_sp = 0; }
+            if (batt_sp_mounted()) batt_sp_off();
             return;
         }
     }
 
-    if (real >= 42) {
+    if (real >= stop) {
         g_charge_batt_hot = 1;
-        if (g_charge_batt_sp) { batt_sp_off(); g_charge_batt_sp = 0; }
+        if (batt_sp_mounted()) {
+            batt_sp_off();
+            log_msg("W", "thermal",
+                    "充电电池伪装熔断：真实 %d℃ ≥ %d℃，已撤销电池伪装（降至 %d℃ 恢复）",
+                    real, stop, stop - 3);
+        } else {
+            log_msg("W", "thermal",
+                    "充电电池伪装暂停：真实 %d℃ ≥ %d℃（降至 %d℃ 恢复）",
+                    real, stop, stop - 3);
+        }
         return;
     }
 
     int tgt = g_c.shell_temp;
     if (tgt < 20) tgt = 20;
     if (tgt > 33) tgt = 33;
-    if (tgt > 34) tgt = 34;
 
     if (real <= tgt) {
-        if (g_charge_batt_sp && real < tgt) { batt_sp_off(); g_charge_batt_sp = 0; }
+        if (g_charge_batt_sp && real < tgt) batt_sp_off();
         return;
     }
 
@@ -4002,24 +4054,79 @@ static void batt_sp_guard(void)
 {
     int want = g_c.batt_spoof;
     if (want <= 0) {
+        g_batt_sp_hot = 0;
+        g_batt_sp_unreadable = 0;
         if (!strcmp(g_c.temp_mode, "charge") && g_charge_batt_sp) return;
         if (g_batt_sp_on) batt_sp_off();
         g_charge_batt_sp = 0;
         return;
     }
-    if (want < 20 || want > 45) { batt_sp_off(); g_charge_batt_sp = 0; return; }
-    if (!strcmp(g_c.temp_mode, "off")) { batt_sp_off(); g_charge_batt_sp = 0; return; }
+    if (want < 20 || want > 45) {
+        g_batt_sp_hot = 0;
+        g_batt_sp_unreadable = 0;
+        batt_sp_off();
+        return;
+    }
+    if (!strcmp(g_c.temp_mode, "off")) {
+        g_batt_sp_hot = 0;
+        g_batt_sp_unreadable = 0;
+        batt_sp_off();
+        return;
+    }
     if (!strcmp(g_c.temp_mode, "charge")) {
         char st[32];
         batt_status(st, sizeof st);
         if (strcmp(st, "Charging") && strcmp(st, "Full")) {
-            if (g_batt_sp_on) batt_sp_off();
-            g_charge_batt_sp = 0;
+            g_batt_sp_hot = 0;
+            g_batt_sp_unreadable = 0;
+            if (batt_sp_mounted()) batt_sp_off();
             return;
         }
     }
 
-    /* 不看真实温度：开着就一直伪装，满速优先 */
+    int stop = g_c.batt_stop;
+    if (stop < 36 || stop > 50) stop = 44;
+
+    int real = batt_temp_ps();
+    if (real < 10) {
+        int was_on = batt_sp_mounted();
+        if (was_on) batt_sp_off();
+        if (!g_batt_sp_unreadable) {
+            g_batt_sp_unreadable = 1;
+            if (was_on)
+                log_msg("W", "thermal",
+                        "电池伪装：电池真实温度不可读，已撤销电池伪装");
+        }
+        return;
+    }
+    g_batt_sp_unreadable = 0;
+
+    if (g_batt_sp_hot) {
+        if (real <= stop - 3) {
+            g_batt_sp_hot = 0;
+            log_msg("I", "thermal",
+                    "电池伪装恢复：真实 %d℃ ≤ %d℃", real, stop - 3);
+        } else {
+            if (batt_sp_mounted()) batt_sp_off();
+            return;
+        }
+    }
+
+    if (real >= stop) {
+        g_batt_sp_hot = 1;
+        if (batt_sp_mounted()) {
+            batt_sp_off();
+            log_msg("W", "thermal",
+                    "电池伪装熔断：真实 %d℃ ≥ %d℃，已撤销电池伪装（降至 %d℃ 恢复）",
+                    real, stop, stop - 3);
+        } else {
+            log_msg("W", "thermal",
+                    "电池伪装暂停：真实 %d℃ ≥ %d℃（降至 %d℃ 恢复）",
+                    real, stop, stop - 3);
+        }
+        return;
+    }
+
     if (want == g_batt_sp_last && g_batt_sp_on) return;
     if (spoof_apply(SC_BATT, want, 1) == 0) {
         g_batt_sp_last = want;
@@ -4108,7 +4215,9 @@ static void charge_tick(void)
     batt_status(st, sizeof st);
     if (strcmp(st, "Charging") && strcmp(st, "Full")) {
         shell_emul(0);
-        if (g_charge_batt_sp) batt_sp_off();
+        if (g_charge_batt_sp || (g_c.batt_spoof <= 0 && batt_sp_mounted())) batt_sp_off();
+        g_charge_batt_hot = 0;
+        g_charge_batt_unreadable = 0;
         g_tl_real[0] = g_tl_out[0] = g_tl_lim[0] = g_tl_zone[0] = 0;
         return;
     }
@@ -4833,6 +4942,8 @@ static int loop_once(int *mode_changed)
             } else {
                 shell_emul(0);
                 if (g_charge_batt_sp) batt_sp_off();
+                g_charge_batt_hot = 0;
+                g_charge_batt_unreadable = 0;
                 g_tl_out[0] = 0;
                 g_tl_lim[0] = 0;
                 spoof_clear_core_nc_if_needed(0);

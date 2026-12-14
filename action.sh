@@ -20,7 +20,9 @@ Quick Charge (QC) 控制入口。
   shell <℃|off>                等同 temp static
   core <off|20-100>            CPU/GPU/DDR 固定伪装
   noncore <off|20-100>         其它温区固定伪装（电池 NTC 要单独用 batt 开）
-  batt <off|20-45>             电池 NTC 伪装（默认关；开着就一直伪装）
+  batt <off|20-45>             电池 NTC 伪装（默认关；超真实熔断线自动撤销）
+  batt stop <36-50>            日常电池伪装真温熔断线 ℃（默认 44，禁止设为 0）
+  batt stop_chg <36-50>        充电电池伪装真温熔断线 ℃（默认 40，禁止设为 0）
   base <20-33>                 伪装温度（只改数值，不切换模式，供 WebUI 用）
   restart                      重启守护进程（改完参数后强制立即生效）
   hz <60-185|off> [soft|hard]  设置刷新率；hard 额外锁定内容帧率匹配
@@ -31,7 +33,7 @@ Quick Charge (QC) 控制入口。
   unlock <on|off>              取消充电阶梯限流（写 thermal HAL 的限流节点，不按温度撤销）
   ufcs <on|off>                UFCS / PPS 自动提流（默认开；检测到公有快充就接管）
   ufcs mv <4000-4600>          目标电池电压 mV
-  ufcs t <36-60>               提流熔断温度 ℃
+  ufcs t <36-55>               提流熔断温度 ℃（禁止设为 0）
   ovp <on|off|4300-4650>       电压红线：单芯超阈值撤票交还原厂（默认 4575，0 关）
   tiers                        充电阶梯诊断：列出所有能限流的节点与当前值
   level <on|off>               诊断日志开关（默认开，开启即详细级；off 仅留错误）
@@ -49,7 +51,7 @@ export PATH
 
 MODDIR="${SD_MODDIR:-}"
 if [ -z "$MODDIR" ] || [ ! -f "$MODDIR/lib/qc.sh" ]; then
-    _d=$(cd "${0%/*}" 2>/dev/null && pwd)
+    case "$0" in /*) _d=${0%/*} ;; *) _d=$(cd "${0%/*}" 2>/dev/null && pwd) ;; esac
     [ -n "$_d" ] && [ -f "$_d/lib/qc.sh" ] || _d=$(pwd)
     [ -f "$_d/lib/qc.sh" ] || _d=/data/adb/modules/quickcharge
     MODDIR=$_d
@@ -61,7 +63,10 @@ fi
 . "$MODDIR/lib/qc.sh"
 
 sd_state_load
-[ "${1:-}" = "power" ] || sd_zone_scan
+case "${1:-}" in
+    power|help|logs) ;;
+    *) sd_zone_scan ;;
+esac
 
 sd_ensure_daemon() {
     [ -n "${SD_NO_DAEMON:-}" ] && return 0
@@ -69,54 +74,58 @@ sd_ensure_daemon() {
 }
 
 sd_do_status() {
-    local mode c nc sz real bc mt src dpid nmn bs
-    mode=$(sd_state_get temp_mode off)
+    local mode c nc sz real bc mt src dpid nmn bs hc _bs _bc _sh _ov _ll
+    mode=${_st_temp_mode:-off}
     [ "$mode" = "dyn" ] && mode=static
-    c=$(sd_state_get core_temp off)
-    nc=$(sd_state_get noncore_temp off)
+    c=${_st_core_temp:-off}
+    nc=${_st_noncore_temp:-off}
     sd_read_real
     sz=${_sd_rr_zone:-none}
     real=$_sd_rr_real
     src=$_sd_rr_src
     [ -n "$sz" ] || sz=none
-    mt=$(sort -u "$SD_MOUNTS" 2>/dev/null | wc -l | tr -d ' ')
+    mt=0
+    [ ! -s "$SD_MOUNTS" ] || mt=$(awk '!s[$0]++{n++} END{print n+0}' "$SD_MOUNTS" 2>/dev/null)
+    case "$mt" in ''|*[!0-9]*) mt=0 ;; esac
 
+    _sd_clamp "${_st_shell_temp:-30}" 20 33 30; _sh=$_sd_rv
     printf '模式      %s' "$mode"
     case "$mode" in
-        static) printf ' · 恒定 %s℃' "$(sd_state_int shell_temp 30 20 33)" ;;
-        charge) printf ' · 恒定 %s℃（插电即写，不设电量阈值）' "$(sd_state_int shell_temp 30 20 33)" ;;
+        static) printf ' · 恒定 %s℃' "$_sh" ;;
+        charge) printf ' · 恒定 %s℃（插电即写，不设电量阈值）' "$_sh" ;;
         off)    printf ' · 未启用（仅配置改写生效）' ;;
     esac
     printf '\n'
     printf '固定伪装  核心 %s   非核心 %s\n' "$c" "$nc"
-    bs=$(sd_state_get batt_spoof off)
+    bs=${_st_batt_spoof:-off}
+    _sd_clamp "${_st_batt_stop:-44}" 36 50 44; _bs=$_sd_rv
+    _sd_clamp "${_st_batt_stop_chg:-40}" 36 50 40; _bc=$_sd_rv
     if [ "$bs" != off ]; then
         if sd_batt_real_v; then
-            printf '电池伪装  %s℃ · 真实 %s℃\n' "$bs" "$_sd_rv"
+            printf '电池伪装  %s℃ · 真实 %s℃（熔断 %s℃ / 充电 %s℃）\n' "$bs" "$_sd_rv" "$_bs" "$_bc"
         else
-            printf '电池伪装  %s℃ · 真实温度读不到\n' "$bs"
+            printf '电池伪装  %s℃ · 真实温度读不到（熔断 %s℃ / 充电 %s℃）\n' "$bs" "$_bs" "$_bc"
         fi
     else
-        printf '电池伪装  关闭（电池 NTC 真实）\n'
+        printf '电池伪装  关闭（电池 NTC 真实；熔断 %s℃ / 充电 %s℃）\n' "$_bs" "$_bc"
     fi
-    if [ "$(sd_state_get chg_unlock 0)" = 1 ]; then
+    if [ "${_st_chg_unlock:-0}" = 1 ]; then
         printf '阶梯解锁  已开启（写 0 解除 HAL 限流，不按温度撤销）\n'
     else
         printf '阶梯解锁  关闭（系统按温度分档；unlock on 可解除）\n'
     fi
-    hc=$(sd_state_get hot_cutoff off)
+    hc=${_st_hot_cutoff:-off}
     if [ "$hc" != off ]; then
         printf '高温保护  %s℃（真实 ≥%s℃ 撤回伪装，降 3℃ 恢复）\n' "$hc" "$hc"
     else
         printf '高温保护  关闭（纯极速，不按温度撤回）\n'
     fi
-    if [ "$(sd_state_get ovp_guard 1)" = 1 ]; then
+    if [ "${_st_ovp_guard:-1}" = 1 ]; then
+        _sd_clamp "${_st_ovp_mv:-4575}" 4300 4650 4575; _ov=$_sd_rv
         if [ -f "$SD_RUN/ovp.hold" ]; then
-            printf '电压红线  %smV · 已触发，锁存到拔线（已撤票交还原厂）\n' \
-                "$(sd_state_int ovp_mv 4575 4300 4650)"
+            printf '电压红线  %smV · 已触发，锁存到拔线（已撤票交还原厂）\n' "$_ov"
         else
-            printf '电压红线  %smV 连两拍 / 4610mV 单拍（撤票交还原厂，锁存到拔线）\n' \
-                "$(sd_state_int ovp_mv 4575 4300 4650)"
+            printf '电压红线  %smV 连两拍 / 4610mV 单拍（撤票交还原厂，锁存到拔线）\n' "$_ov"
         fi
     else
         printf '电压红线  关闭\n'
@@ -176,16 +185,26 @@ sd_do_status() {
     read -r bc 2>/dev/null <"$SD_DATA/boot.count"
     case "$bc" in ''|*[!0-9]*) bc=0 ;; esac
     [ "$bc" -gt 3 ] && printf '⚠ 安全模式：连续 %s 次开机未完成，本次未挂载配置\n' "$bc"
-    printf '诊断日志  %s\n' "$( [ "$(sd_state_int log_level 2 0 2)" = 0 ] && printf '关闭' || printf '开启（详细）' )"
+    _sd_clamp "${_st_log_level:-2}" 0 2 2; _ll=$_sd_rv
+    printf '诊断日志  %s\n' "$( [ "$_ll" = 0 ] && printf '关闭' || printf '开启（详细）' )"
 }
 
 sd_do_json() {
     local mode c nc sz sname real bc mt dm hz hzn zc _e src rage dage shv shset _cacheout mmn
-    local chg=false ms mw rj tgt
-    mode=$(sd_state_get temp_mode off)
+    local chg=false ms mw rj tgt _ver="" _line=""
+    local _j_shell_temp _j_log_level _j_batt_stop _j_batt_stop_chg _j_ufcs_auto _j_ufcs_t _j_ufcs_mv _j_tick
+    mode=${_st_temp_mode:-off}
     [ "$mode" = "dyn" ] && mode=static
-    c=$(sd_state_get core_temp off)
-    nc=$(sd_state_get noncore_temp off)
+    c=${_st_core_temp:-off}
+    nc=${_st_noncore_temp:-off}
+    _sd_clamp "${_st_shell_temp:-30}" 20 33 30; _j_shell_temp=$_sd_rv
+    _sd_clamp "${_st_log_level:-2}" 0 2 2; _j_log_level=$_sd_rv
+    _sd_clamp "${_st_batt_stop:-44}" 36 50 44; _j_batt_stop=$_sd_rv
+    _sd_clamp "${_st_batt_stop_chg:-40}" 36 50 40; _j_batt_stop_chg=$_sd_rv
+    _sd_clamp "${_st_ufcs_auto:-1}" 0 1 1; _j_ufcs_auto=$_sd_rv
+    _sd_clamp "${_st_ufcs_t:-42}" 36 55 42; _j_ufcs_t=$_sd_rv
+    _sd_clamp "${_st_ufcs_mv:-4400}" 4000 4600 4400; _j_ufcs_mv=$_sd_rv
+    _sd_clamp "${_st_tick:-15}" 5 300 15; _j_tick=$_sd_rv
     _sd_lv=0
     sd_read_real
     sname=${_sd_rr_zone:-none}
@@ -194,7 +213,9 @@ sd_do_json() {
     src=$_sd_rr_src
     rage=-1
     [ "$src" = "cache" ] && rage=$_sd_tl_age
-    mt=$(sort -u "$SD_MOUNTS" 2>/dev/null | wc -l | tr -d ' ')
+    mt=0
+    [ ! -s "$SD_MOUNTS" ] || mt=$(awk '!s[$0]++{n++} END{print n+0}' "$SD_MOUNTS" 2>/dev/null)
+    case "$mt" in ''|*[!0-9]*) mt=0 ;; esac
     dm=false; sd_daemon_pid >/dev/null && dm=true
     dage=-1
     sd_hb_age && dage=$_sd_rv
@@ -213,38 +234,46 @@ sd_do_json() {
         sd_shell_target >/dev/null
         if [ -n "$_cacheout" ]; then tgt=$_cacheout; else tgt=$_sd_last_out; fi
     fi
-    shv=$(sd_state_int shell_temp 30 20 33)
+    shv=$_j_shell_temp
     shset=$shv
     [ -n "$_sd_last_base" ] && shv=$_sd_last_base
-    hz=$(sd_state_get hz off)
+    hz=${_st_hz:-off}
     hzn=0; hzh=0; hzs=off
     case "$hz" in
         off|'') hz=off ;;
         *) hzn=$(sd_hz_now 2>/dev/null || echo 0)
-           hzh=$(sd_state_get hz_hard 0)
+           hzh=${_st_hz_hard:-0}
            hzs=$(sd_hz_state_text) ;;
     esac
     case "$real" in ''|*[!0-9]*) rj=null ;; *) rj=$real ;; esac
 
+    sd_prop_fix "$MODDIR/module.prop"
+    if [ -f "$MODDIR/module.prop" ]; then
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            _line=${_line%"$SD_CR"}
+            case "$_line" in version=*) _ver=${_line#*=}; break ;; esac
+        done <"$MODDIR/module.prop" 2>/dev/null
+    fi
     printf '{"version":"%s","mode":"%s","shell_temp":%s,"shell_set":%s,"target":%s,' \
-        "$(sd_prop_get version)" \
-        "$mode" "$shv" "$shset" "$tgt"
+        "$_ver" "$mode" "$shv" "$shset" "$tgt"
     printf '"core":"%s","noncore":"%s","level":"%s",' \
-        "$c" "$nc" "$(sd_state_int log_level 2 0 2)"
+        "$c" "$nc" "$_j_log_level"
     printf '"sentinel":"%s","real":%s,"real_src":"%s","real_age":%s,"real_why":"%s","emul_ok":%s,' \
         "$sname" "$rj" "$src" "$rage" "${_sd_rr_why:-}" "${_sd_rr_emul:--1}"
     [ "$_sd_screen_ticks" -gt 0 ] || { sd_screen_tick; sd_screen_tick; }
     _sbase=0
-    [ -f "$SD_FCC_NORM" ] && _sbase=$(tr -d '\r\n' <"$SD_FCC_NORM" 2>/dev/null)
+    if sd_read1 "$SD_FCC_NORM"; then _sbase=$_sd_rv; fi
     case "$_sbase" in ''|*[!0-9]*) _sbase=0 ;; esac
     printf '"screen":%s,"screen_mode":"%s","screen_base":%s,' \
         "$([ "$_sd_screen_on" = 0 ] && echo 0 || echo 1)" \
         "$(sd_scr_state)" "$_sbase"
-    printf '"batt_spoof":"%s","hot_cutoff":"%s","batt_real":%s,"unlock":%s,' \
-        "$(sd_state_get batt_spoof off)" \
-        "$(sd_state_get hot_cutoff off)" \
+    printf '"batt_spoof":"%s","hot_cutoff":"%s","batt_real":%s,"batt_stop":%s,"batt_stop_chg":%s,"unlock":%s,' \
+        "${_st_batt_spoof:-off}" \
+        "${_st_hot_cutoff:-off}" \
         "$(sd_batt_real_v && printf '%s' "$_sd_rv" || printf 'null')" \
-        "$([ "$(sd_state_get chg_unlock 0)" = 1 ] && echo true || echo false)"
+        "$_j_batt_stop" \
+        "$_j_batt_stop_chg" \
+        "$([ "${_st_chg_unlock:-0}" = 1 ] && echo true || echo false)"
     sd_proto_forget
     sd_proto_resolve
     local _ufp="" _ufma=0 _ufmv=0 _ufhold=0 _ufsoft=0 _ufcool=0
@@ -255,11 +284,11 @@ sd_do_json() {
     sd_uf_soft_ok || _ufsoft=1
     sd_uf_cool_ok || _ufcool=1
     printf '"proto":"%s","uf":"%s","uf_auto":%s,"uf_ma":%s,"uf_mv":%s,"uf_t":%s,"uf_tgt":%s,"uf_hold":%s,"uf_soft":%s,"uf_cool":%s,' \
-        "${_sd_proto:-unknown}" "$(sd_uf_state)" "$(sd_state_int ufcs_auto 1 0 1)" \
-        "$_ufma" "$_ufmv" "$(sd_state_int ufcs_t 42 36 60)" \
-        "$(sd_state_int ufcs_mv 4400 4000 4600)" "$_ufhold" "$_ufsoft" "$_ufcool"
+        "${_sd_proto:-unknown}" "$(sd_uf_state)" "$_j_ufcs_auto" \
+        "$_ufma" "$_ufmv" "$_j_ufcs_t" \
+        "$_j_ufcs_mv" "$_ufhold" "$_ufsoft" "$_ufcool"
     printf '"log_level":%s,"tick":%s,"mounted":%s,"daemon":%s,"daemon_age":%s,"boot_count":%s,"safety":%s,' \
-        "$(sd_state_int log_level 2 0 2)" "$(sd_state_int tick 15 5 300)" \
+        "$_j_log_level" "$_j_tick" \
         "$mt" "$dm" "$dage" "$bc" "$([ "$bc" -gt 3 ] && echo true || echo false)"
     zc=0; for _e in $_sd_zones; do zc=$((zc + 1)); done
     nmn=0
@@ -271,7 +300,8 @@ sd_do_json() {
     sd_mm_active && mmn=$(sd_mm_name)
     sd_module_state
     ms=$_sd_ms
-    mw=$(printf '%s' "$_sd_ms_why" | tr -d '"\\')
+    mw=$_sd_ms_why
+    case "$mw" in *\"*|*\\*) mw=$(printf '%s' "$mw" | tr -d '"\\') ;; esac
     printf '"mount_mode":"%s","mm_name":"%s","nm_files":%s,' \
         "$(sd_mount_mode)" "$mmn" "$nmn"
     printf '"module_state":"%s","module_why":"%s"}\n' "$ms" "$mw"
@@ -388,7 +418,7 @@ sd_set_pscale() {
 
 
 _sd_batt_rebuild_overrides() {
-    [ "$(sd_state_get overrides_off 0)" = 0 ] || return 0
+    [ "${_st_overrides_off:-0}" = 0 ] || return 0
     sd_umount_overrides
     rm -f "$SD_BUILT" 2>/dev/null
     sd_build_overrides
@@ -398,29 +428,40 @@ _sd_batt_rebuild_overrides() {
 }
 
 sd_set_batt() {
-    local v="$1" real
+    local v="$1" real _bs _bc
     case "$v" in
         off|0)
             sd_state_set batt_spoof off || { echo "写入 state.conf 失败" >&2; return 1; }
-            sd_spoof_batt_off
+            sd_spoof_batt_off || { echo "部分电池温区未恢复，请检查日志"; return 1; }
             _sd_batt_rebuild_overrides
             sd_info cmd "电池 NTC 伪装 → 关闭"
             echo "电池 NTC 伪装 -> 关闭（电池温度恢复真实）"
             return 0 ;;
     esac
     case "$v" in
-        ''|*[!0-9]*) echo "用法: batt off|20-45"; return 1 ;;
+        ''|*[!0-9]*) echo "用法: batt off|20-45|stop <36-50>|stop_chg <36-50>"; return 1 ;;
     esac
     if [ "$v" -lt 20 ] || [ "$v" -gt 45 ]; then
         echo "电池伪装只能设 20-45℃（超出范围拒绝写入）"
         return 1
     fi
-    real=--
-    sd_batt_real_v && real=$_sd_rv
+    if ! sd_batt_real_v; then
+        sd_spoof_batt_off
+        echo "无法获取真实电池温度，拒绝开启电池伪装"
+        return 1
+    fi
+    real=$_sd_rv
+    _sd_clamp "${_st_batt_stop:-44}" 36 50 44; _bs=$_sd_rv
+    if [ "$real" -ge "$_bs" ]; then
+        sd_spoof_batt_off
+        echo "真实电池温度 ${real}℃ 已达到熔断线 ${_bs}℃，拒绝开启电池伪装"
+        return 1
+    fi
     sd_state_set batt_spoof "$v" || { echo "写入 state.conf 失败" >&2; return 1; }
     if sd_spoof_apply batt "$v" >/dev/null 2>&1; then
-        sd_info cmd "电池 NTC 伪装 → ${v}℃（真实 ${real}℃）"
-        echo "电池 NTC 伪装 -> ${v}℃（真实 ${real}℃；不按温度撤销）"
+        _sd_clamp "${_st_batt_stop_chg:-40}" 36 50 40; _bc=$_sd_rv
+        sd_info cmd "电池 NTC 伪装 → ${v}℃（真实 ${real}℃；熔断 ${_bs}℃ / 充电 ${_bc}℃）"
+        echo "电池 NTC 伪装 -> ${v}℃（真实 ${real}℃；真温 ≥${_bs}℃ 自动撤销）"
         echo "  注意：系统读到的电池温度被钉在 ${v}℃，与真实 ${real}℃ 不一致；"
         echo "        按温区判档的策略会据此重新算电流，功率可能跟着抖。"
         _sd_batt_rebuild_overrides
@@ -583,12 +624,12 @@ case "$1" in
                       sd_info cmd "UFCS 目标电压 → ${v}mV"
                       echo "目标电压 -> ${v}mV" ;;
                  t)   v="${2:-}"
-                      case "$v" in ''|*[!0-9]*) echo "熔断温度需为 36~60 的整数"; exit 1 ;; esac
-                      { [ "$v" -ge 36 ] && [ "$v" -le 60 ]; } || { echo "熔断温度需为 36~60 的整数"; exit 1; }
+                      case "$v" in ''|*[!0-9]*) echo "熔断温度需为 36~55 的整数（禁止设为 0）"; exit 1 ;; esac
+                      { [ "$v" -ge 36 ] && [ "$v" -le 55 ]; } || { echo "熔断温度需为 36~55 的整数（禁止设为 0）"; exit 1; }
                       sd_state_set ufcs_t "$v" || { echo "写入 state.conf 失败" >&2; exit 1; }
                       sd_info cmd "UFCS 熔断温度 → ${v}℃"
                       echo "熔断温度 -> ${v}℃" ;;
-                 *)   echo "用法：ufcs on|off|mv <4000-4600>|t <36-60>"; exit 1 ;;
+                 *)   echo "用法：ufcs on|off|mv <4000-4600>|t <36-55>"; exit 1 ;;
              esac ;;
     ovp)     shift
              _ov=${1:-}
@@ -621,7 +662,36 @@ case "$1" in
              echo ;;
     snap)    sd_chg_snapshot 1; echo "已写入日志：$(sd_chg_line)" ;;
     pscale)  shift; sd_set_pscale "${1:-100}" ;;
-    batt)     shift; sd_set_batt "${1:-off}" ;;
+    batt)     shift
+              case "${1:-}" in
+                  stop)
+                      shift
+                      if [ "${1:-}" = chg ]; then
+                          shift
+                          v="${1:-}"
+                          case "$v" in ''|*[!0-9]*) echo "充电熔断温度需为 36~50 的整数（禁止设为 0）"; exit 1 ;; esac
+                          { [ "$v" -ge 36 ] && [ "$v" -le 50 ]; } || { echo "充电熔断温度需为 36~50 的整数（禁止设为 0）"; exit 1; }
+                          sd_state_set batt_stop_chg "$v" || { echo "写入 state.conf 失败" >&2; exit 1; }
+                          sd_info cmd "电池伪装充电熔断 → ${v}℃"
+                          echo "电池伪装充电熔断 -> ${v}℃（真实 ≥${v}℃ 撤销，降至 $((v - 3))℃ 恢复）"
+                      else
+                          v="${1:-}"
+                          case "$v" in ''|*[!0-9]*) echo "电池伪装熔断温度需为 36~50 的整数（禁止设为 0）"; exit 1 ;; esac
+                          { [ "$v" -ge 36 ] && [ "$v" -le 50 ]; } || { echo "电池伪装熔断温度需为 36~50 的整数（禁止设为 0）"; exit 1; }
+                          sd_state_set batt_stop "$v" || { echo "写入 state.conf 失败" >&2; exit 1; }
+                          sd_info cmd "电池伪装熔断 → ${v}℃"
+                          echo "电池伪装熔断 -> ${v}℃（真实 ≥${v}℃ 撤销，降至 $((v - 3))℃ 恢复）"
+                      fi ;;
+                  stop_chg)
+                      shift
+                      v="${1:-}"
+                      case "$v" in ''|*[!0-9]*) echo "充电熔断温度需为 36~50 的整数（禁止设为 0）"; exit 1 ;; esac
+                      { [ "$v" -ge 36 ] && [ "$v" -le 50 ]; } || { echo "充电熔断温度需为 36~50 的整数（禁止设为 0）"; exit 1; }
+                      sd_state_set batt_stop_chg "$v" || { echo "写入 state.conf 失败" >&2; exit 1; }
+                      sd_info cmd "电池伪装充电熔断 → ${v}℃"
+                      echo "电池伪装充电熔断 -> ${v}℃（真实 ≥${v}℃ 撤销，降至 $((v - 3))℃ 恢复）" ;;
+                  *) sd_set_batt "${1:-off}" ;;
+              esac ;;
     cutoff)  shift; sd_set_cutoff "${1:-off}" ;;
     unlock)  shift
              case "${1:-}" in

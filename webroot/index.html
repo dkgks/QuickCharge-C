@@ -67,10 +67,27 @@
   .seg button.on,.seg4 button.on{background:rgba(255,107,53,.14);border-color:var(--accent);color:var(--accent)}
   .tag{float:right;font-size:10px;font-weight:400;color:var(--dim);border:1px solid var(--line);
     border-radius:6px;padding:1px 6px;letter-spacing:0}
+  .telemetry h2{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+  .telemetry .tag{float:none;font-size:11px;max-width:100%;white-space:normal;line-height:1.45}
   .pwr{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;text-align:center;margin:2px 0 8px}
   .pwr .k{font-size:11px;color:var(--dim);margin-bottom:3px}
   .pwr .v{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums}
-  #spark{width:100%;height:56px;display:block}
+  .telemetry #pw{color:var(--accent)}
+  .tbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;margin:2px 0 6px;
+    font-size:11px;color:var(--dim)}
+  .legend{display:flex;align-items:center;gap:10px}
+  .legend i{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:4px;vertical-align:0}
+  .legend .lw i{background:var(--accent)}
+  .legend .lt i{background:#38bdf8}
+  .stime{margin-left:auto;font-variant-numeric:tabular-nums}
+  .rates{display:inline-flex;gap:3px}
+  .rates button{padding:2px 7px;border-radius:7px;border:1px solid var(--line);background:transparent;
+    color:var(--dim);font-size:11px;font-weight:600;line-height:1.4;cursor:pointer;
+    transition:background .16s ease,border-color .16s ease,color .16s ease}
+  .rates button.on{background:rgba(255,107,53,.14);border-color:var(--accent);color:var(--accent)}
+  .telemetry.stale .pwr,.telemetry.stale canvas{opacity:.55}
+  .telemetry.stale .tag{color:var(--fg);border-color:var(--accent)}
+  #spark{width:100%;height:72px;display:block}
   .switch{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--dim)}
   .hint{font-size:12px;color:var(--dim);margin-top:10px;line-height:1.6}
   .switch input{width:18px;height:18px;accent-color:var(--accent)}
@@ -179,12 +196,21 @@
   <div class="sum" id="sum"></div>
 </div>
 
-<div class="card">
+<div class="card telemetry" id="telemetry">
   <h2>实时功耗 <span class="tag" id="psrc"></span></h2>
   <div class="pwr">
     <div><div class="k">电流</div><div class="v" id="pma">—</div></div>
     <div><div class="k">功率</div><div class="v" id="pw">—</div></div>
     <div><div class="k">电池</div><div class="v" id="ptemp">—</div></div>
+  </div>
+  <div class="tbar">
+    <div class="legend"><span class="lw"><i></i>功率 W</span><span class="lt"><i></i>温度 ℃</span></div>
+    <span class="stime" id="sampleTime">尚未采样</span>
+    <div class="rates" id="rateSeg" role="group" aria-label="刷新间隔">
+      <button type="button" data-ms="1000">1s</button>
+      <button type="button" data-ms="3000" class="on">3s</button>
+      <button type="button" data-ms="5000">5s</button>
+    </div>
   </div>
   <canvas id="spark"></canvas>
 </div>
@@ -296,7 +322,7 @@
 </div>
 
 <footer>
-  Quick Charge · Fork by dkgks（基于 Xiaohao）
+  Quick Charge · Xiaohao（dkgks修改版）
   <div class="lic">GPLv3 开源免费</div>
 </footer>
 
@@ -323,8 +349,12 @@
   var hzAt = 0;
   var timer = null;
   var pwr = [];
+  var tempArr = [];
   var pwrTimer = null;
   var pwrBusy = false;
+  var pwrMs = 3000;
+  var sampleEpoch = 0;
+  var lastSample = "";
   var lastBatt = 30;
   var lastCore = 45;
   var CAND = ["/data/adb/modules/quickcharge", "/data/adb/modules_update/quickcharge"];
@@ -345,6 +375,11 @@
   var CALL = "";
   var SEQ = 0;
   function num(v) { return (v === null || v === undefined || v === "") ? 0 : (Number(v) || 0); }
+  function metricNumber(x) {
+    if (typeof x !== "number" && (typeof x !== "string" || !x.trim())) return null;
+    var n = Number(x);
+    return isFinite(n) ? n : null;
+  }
   function str(v) { return (v === null || v === undefined) ? "" : String(v); }
   function escHtml(v) {
     return str(v).replace(/&/g, "&amp;").replace(/</g, "&lt;")
@@ -841,34 +876,66 @@
     var i, n = el.children;
     for (i = 0; i < n.length; i++) fn(n[i], i);
   }
-  /* 平滑在守护侧做（5 点中值），这里直接画后端给的值。
-     再叠一层三点中值会让降档晚 2 个点才显示，看起来像"反应慢"。 */
+  /* 功率 + 电池温度双曲线：左轴自适应功率（至少 10W 跨度），右轴自适应温度；
+     温度读数缺失时直接断线，不填 0 也不跨缺口连线。 */
   function drawSpark() {
     var c = $("spark");
     if (!c || !c.getContext) return;
     var dpr = window.devicePixelRatio || 1;
-    var w = c.clientWidth || 320, h = c.clientHeight || 56;
-    if (c.width !== Math.round(w * dpr)) {
+    var w = c.clientWidth || 320, h = c.clientHeight || 72;
+    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
       c.width = Math.round(w * dpr);
       c.height = Math.round(h * dpr);
     }
     var g = c.getContext("2d");
+    if (!g) return;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, w, h);
     if (pwr.length < 2) return;
-    var pts = pwr;
-    var max = Math.max.apply(null, pts), min = Math.min.apply(null, pts);
-    /* 纵轴至少留 10W 跨度：原来贴着 min~max 画，±0.3W 的读数抖动
-       会被放大成整屏锯齿，看着像功率在乱跳。 */
+    var n = pwr.length, i, x, y;
+    var max = Math.max.apply(null, pwr), min = Math.min.apply(null, pwr);
     var mid = (max + min) / 2, span = Math.max(max - min, 10);
     var lo = mid - span * 0.62, hi = mid + span * 0.62;
     if (lo < 0) { hi -= lo; lo = 0; }
     if (hi - lo < 1) hi = lo + 1;
-    var pad = 3, i, x, y;
+    var pad = 4;
+
+    var tv = [], hasT = false, tmin = 1e9, tmax = -1e9;
+    for (i = 0; i < n; i++) {
+      var t = metricNumber(tempArr[i]);
+      tv.push(t);
+      if (t !== null) {
+        hasT = true;
+        if (t < tmin) tmin = t;
+        if (t > tmax) tmax = t;
+      }
+    }
+    if (hasT) {
+      var tspan = Math.max(tmax - tmin, 10);
+      var tmid = (tmax + tmin) / 2;
+      tmin = tmid - tspan * 0.62;
+      tmax = tmid + tspan * 0.62;
+    }
+
+    if (hasT) {
+      g.beginPath();
+      var started = false;
+      for (i = 0; i < n; i++) {
+        if (tv[i] === null) { started = false; continue; }
+        x = pad + (w - pad * 2) * i / (n - 1);
+        y = h - pad - (h - pad * 2) * (tv[i] - tmin) / (tmax - tmin);
+        if (started) g.lineTo(x, y); else { g.moveTo(x, y); started = true; }
+      }
+      g.strokeStyle = "#38bdf8";
+      g.lineWidth = 1.6;
+      g.lineJoin = "round";
+      g.stroke();
+    }
+
     g.beginPath();
-    for (i = 0; i < pts.length; i++) {
-      x = pad + (w - pad * 2) * i / (pts.length - 1);
-      y = h - pad - (h - pad * 2) * (pts[i] - lo) / (hi - lo);
+    for (i = 0; i < n; i++) {
+      x = pad + (w - pad * 2) * i / (n - 1);
+      y = h - pad - (h - pad * 2) * (pwr[i] - lo) / (hi - lo);
       if (i) g.lineTo(x, y); else g.moveTo(x, y);
     }
     var accent = getComputedStyle(document.documentElement).getPropertyValue("--accent");
@@ -882,51 +949,109 @@
     g.closePath();
     g.fillStyle = "rgba(255,107,53,.12)";
     g.fill();
-    /* 末点圆点：曲线末端是当前值，一眼能对上上面的数字 */
+
+    /* 曲线末点圆点 */
     g.beginPath();
-    g.arc(w - pad, h - pad - (h - pad * 2) * (pts[pts.length - 1] - lo) / (hi - lo), 2.4, 0, Math.PI * 2);
+    g.arc(w - pad, h - pad - (h - pad * 2) * (pwr[n - 1] - lo) / (hi - lo), 2.4, 0, Math.PI * 2);
     g.fillStyle = accent;
     g.fill();
+    if (hasT && tv[n - 1] !== null) {
+      g.beginPath();
+      g.arc(w - pad, h - pad - (h - pad * 2) * (tv[n - 1] - tmin) / (tmax - tmin), 2.2, 0, Math.PI * 2);
+      g.fillStyle = "#38bdf8";
+      g.fill();
+    }
+  }
+  function renderRate() {
+    var seg = $("rateSeg");
+    if (!seg) return;
+    eachChild(seg, function (b) {
+      b.className = Number(b.getAttribute("data-ms")) === pwrMs ? "on" : "";
+    });
+  }
+  function initRate() {
+    var saved = Number(foldGet("qc.rate"));
+    if (saved === 1000 || saved === 3000 || saved === 5000) pwrMs = saved;
+    renderRate();
+  }
+  function setPowerRate(ms) {
+    if (ms !== 1000 && ms !== 3000 && ms !== 5000) return;
+    pwrMs = ms;
+    foldSet("qc.rate", String(ms));
+    renderRate();
+    if (pwrTimer) {
+      clearInterval(pwrTimer);
+      pwrTimer = null;
+      startPower();
+    }
   }
   function samplePower() {
     if (!MOD || document.hidden || pwrBusy) return;
+    var epoch = sampleEpoch;
     pwrBusy = true;
     run("power", function (r) {
+      if (epoch !== sampleEpoch) return;
       pwrBusy = false;
       var d = parseJSON(r.out);
-      if (!d) {
-        $("psrc").textContent = "读数失败 · 显示的是上次结果";
+      var w = metricNumber(d && d.w);
+      var ma = metricNumber(d && d.ma);
+      var t = metricNumber(d && d.temp);
+      if (!d || (w === null && t === null && ma === null)) {
+        addCls($("telemetry"), "stale");
+        $("psrc").textContent = lastSample ? "读数失败 · 显示的是上次结果" : "读数失败 · 自动重试";
         $("psrc").style.display = "";
+        pwr = [];
+        tempArr = [];
+        drawSpark();
         return;
       }
-      var tag = [];
+      delCls($("telemetry"), "stale");
+      lastSample = new Date().toTimeString().slice(0, 8);
+      $("sampleTime").textContent = lastSample + " 更新";
+      var status = d.status === "Charging" ? "充电中"
+        : d.status === "Full" ? "已充满"
+        : d.status === "Discharging" ? "放电中"
+        : d.status === "Not charging" ? "未在充电"
+        : "状态未知";
+      var tag = [status];
+      var cap = metricNumber(d.cap);
+      if (cap !== null && cap >= 0 && cap <= 100) tag.push(Math.round(cap) + "%");
       if (d.cells === 2) tag.push("双电芯");
       if (d.plat === "mtk") tag.push("MTK");
       else if (d.plat === "qcom") tag.push("高通");
-      var stt = d.status || "Unknown";
-      if (stt !== "Charging" && stt !== "Full") tag.push("未接充电器");
       $("psrc").textContent = tag.join(" · ");
       $("psrc").style.display = tag.length ? "" : "none";
-      $("pma").textContent = d.ma === null ? "—" : d.ma + " mA";
-      $("pw").textContent = d.w === null ? "—" : d.w + " W";
-      $("ptemp").textContent = d.temp === null ? "—" : d.temp + "℃";
-      if (d.w !== null && d.w !== undefined) {
-        pwr.push(Number(d.w));
-        if (pwr.length > 60) pwr.shift();
+      $("pma").textContent = ma === null ? "—" : ma + " mA";
+      $("pw").textContent = w === null ? "—" : w.toFixed(2) + " W";
+      $("ptemp").textContent = t === null ? "—" : t + "℃";
+      if (w === null) {
+        pwr = [];
+        tempArr = [];
+        drawSpark();
+      } else {
+        pwr.push(w);
+        tempArr.push(t);
+        var keep = Math.max(20, Math.round(180000 / pwrMs));
+        while (pwr.length > keep) { pwr.shift(); tempArr.shift(); }
         drawSpark();
       }
     });
   }
   function startPower() {
-    if (pwrTimer || !MOD) return;
+    if (pwrTimer || !MOD || document.hidden) return;
     samplePower();
-    pwrTimer = setInterval(samplePower, 3000);
+    pwrTimer = setInterval(samplePower, pwrMs);
   }
   function stopPower() {
+    sampleEpoch++;
+    pwrBusy = false;
+    addCls($("telemetry"), "stale");
+    $("psrc").textContent = "等待刷新";
+    $("psrc").style.display = "";
     if (pwrTimer) { clearInterval(pwrTimer); pwrTimer = null; }
     pwr = [];
-    var c = $("spark");
-    if (c && c.getContext) c.getContext("2d").clearRect(0, 0, c.width, c.height);
+    tempArr = [];
+    drawSpark();
   }
   var _laterT = null;
   function _later(fn, ms) { clearTimeout(_laterT); _laterT = setTimeout(fn, ms); }
@@ -934,15 +1059,22 @@
   var _inflight = {};
   function apply(arg, okMsg, opts) {
     opts = opts || {};
-    if (_inflight[arg]) return;
-    _inflight[arg] = 1;
+    if (_inflight[arg]) {
+      if (opts.done) _inflight[arg].push(opts.done);
+      return;
+    }
+    _inflight[arg] = opts.done ? [opts.done] : [];
     var fired = false;
     function fin(ok) {
-      delete _inflight[arg];
       if (fired) return;
       fired = true;
-      if (opts.done) { try { opts.done(ok); } catch (e) {} }
-      if (opts.quiet) _later(function () { load(); }, ok ? 900 : 300);
+      var callbacks = _inflight[arg] || [];
+      delete _inflight[arg];
+      for (var i = 0; i < callbacks.length; i++) {
+        try { callbacks[i](ok); } catch (e) {}
+      }
+      if (!ok) _later(function () { load(); }, 300);
+      else if (opts.quiet) _later(function () { load(); }, 900);
       else load();
     }
     function go() {
@@ -1063,7 +1195,7 @@
       r.t = setTimeout(function () {
         apply(r.cmd(v), "已更新", {
           quiet: true,
-          done: function () { r.hold = new Date().getTime() + 250; }
+          done: function (ok) { r.hold = ok ? (new Date().getTime() + 250) : 0; }
         });
       }, 200);
     });
@@ -1190,6 +1322,12 @@
   }
   function boot() {
     initFolds();
+    initRate();
+    bindTap("rateSeg", function (e) {
+      var b = closest(e.target, "button");
+      if (!b) return;
+      setPowerRate(Number(b.getAttribute("data-ms")));
+    });
     if (!bridgeName()) {
       fail("无 WebUI 控制接口，请在 KernelSU / APatch / MMRL 中打开；Magisk 请在终端运行：su -c sh /data/adb/modules/quickcharge/action.sh");
     } else {

@@ -314,11 +314,11 @@ chk "bms 不参与电池伪装" "$nb" "34500"
 # 哨兵仍要读真温 34
 out=$(run once)
 echo "$out" | grep -q 'real=34' && ok "哨兵读真实温度" || bad "哨兵读了伪装值：$out"
-# 真实温度到 47：不撤销，伪装继续
+# v3.1.33 起手动电池伪装默认 batt_stop=44℃：真实温度到 47℃ 自动撤销并记 W [thermal]
 printf '47000\n' >"$ROOT/sys/class/power_supply/battery/temp"
 run sensor >/dev/null
-chk "电池 47℃ 仍保持伪装" "$(val "$(z thermal_zone0)/temp")" "30000"
-nhas "没有硬上限撤销日志" "硬上限" "$BASE/data/log.txt"
+chk "电池 47℃ 触发 batt_stop 撤销伪装" "$(val "$(z thermal_zone0)/temp")" "34000"
+has "电池 47℃ 撤销记 W [thermal]" "W \[thermal\] .*电池伪装熔断" "$BASE/data/log.txt"
 printf '34000\n' >"$ROOT/sys/class/power_supply/battery/temp"
 
 # ============================================================ 9. off 模式
@@ -1489,6 +1489,117 @@ printf 'Full\n' >"$ROOT/sys/class/power_supply/battery/status"
 sleep 3
 has "C: status=Full 日志标签为充满" "\\[chg\\] 充满 " "$BASE/data/log.txt"
 nhas "C: status=Full 不再误记为插电" "\\[chg\\] 插电 .*status=Full" "$BASE/data/log.txt"
+daemon_stop
+
+# ============================================================ 37. v3.1.33 C 侧回归
+echo "[37] v3.1.33 C 侧回归：batt_stop/batt_stop_chg 3℃ 滞回 / fail-closed 失读撤销 / POWER_SUPPLY_TEMP / ufcs_t<=55"
+# 37a. charge 自动电池伪装：默认 batt_stop_chg=40℃（0 被拒绝回退 40℃）+ 3℃ 滞回（38℃ 保持撤销，37℃ 恢复）
+setup
+state charge 30
+printf 'batt_stop_chg=0\n' >>"$BASE/data/state.conf"
+printf '36000\n' >"$ROOT/sys/class/power_supply/battery/temp"
+printf '36000\n' >"$(z thermal_zone0)/temp"
+screen_on
+daemon_start
+sleep 6
+chk "C: charge 模式 36℃ 自动伪装电池温区 30℃" "$(val "$(z thermal_zone0)/temp")" "30000"
+printf '40000\n' >"$ROOT/sys/class/power_supply/battery/temp"
+sleep 7
+chk "C: batt_stop_chg=0 被拒绝(回退40℃)，40℃ 撤销伪装" "$(val "$(z thermal_zone0)/temp")" "36000"
+has "C: charge 电池伪装熔断记 W [thermal]" "W \\[thermal\\] .*充电电池伪装熔断：真实 40℃ ≥ 40℃" "$BASE/data/log.txt"
+printf '38000\n' >"$ROOT/sys/class/power_supply/battery/temp"
+sleep 7
+chk "C: 38℃ 仍在 3℃ 滞回区间，保持撤销" "$(val "$(z thermal_zone0)/temp")" "36000"
+printf '37000\n' >"$ROOT/sys/class/power_supply/battery/temp"
+sleep 7
+chk "C: 降至 37℃ (40-3) 重新恢复电池伪装 30℃" "$(val "$(z thermal_zone0)/temp")" "30000"
+daemon_stop
+
+# 37b. 手动 batt_spoof=30：batt_stop=0 被拒绝回退 44℃，44℃ 熔断 + 3℃ 滞回（42℃ 保持撤销，41℃ 恢复）
+setup
+state static 30
+printf 'batt_spoof=30\n' >>"$BASE/data/state.conf"
+printf 'batt_stop=0\n'   >>"$BASE/data/state.conf"
+printf '36000\n' >"$ROOT/sys/class/power_supply/battery/temp"
+printf '36000\n' >"$(z thermal_zone0)/temp"
+screen_on
+daemon_start
+sleep 6
+chk "C: 手动 batt_spoof=30 在 36℃ 生效" "$(val "$(z thermal_zone0)/temp")" "30000"
+printf '44000\n' >"$ROOT/sys/class/power_supply/battery/temp"
+sleep 7
+chk "C: batt_stop=0 被拒绝(回退44℃)，44℃ 撤销伪装" "$(val "$(z thermal_zone0)/temp")" "36000"
+has "C: 手动电池伪装熔断记 W [thermal]" "W \\[thermal\\] .*电池伪装熔断：真实 44℃ ≥ 44℃" "$BASE/data/log.txt"
+printf '42000\n' >"$ROOT/sys/class/power_supply/battery/temp"
+sleep 7
+chk "C: 42℃ 仍在 3℃ 滞回区间，保持撤销" "$(val "$(z thermal_zone0)/temp")" "36000"
+printf '41000\n' >"$ROOT/sys/class/power_supply/battery/temp"
+sleep 7
+chk "C: 降至 41℃ (44-3) 重新恢复手动电池伪装 30℃" "$(val "$(z thermal_zone0)/temp")" "30000"
+daemon_stop
+
+# 37c. 电池温度不可读（空文件/缺失）立即撤销在位电池伪装（fail-closed）且仅告警一次
+setup
+state charge 30
+printf '36000\n' >"$ROOT/sys/class/power_supply/battery/temp"
+printf '36000\n' >"$(z thermal_zone0)/temp"
+screen_on
+daemon_start
+sleep 6
+chk "C: fail-closed 前置 charge 自动电池伪装在位" "$(val "$(z thermal_zone0)/temp")" "30000"
+: >"$ROOT/sys/class/power_supply/battery/temp"
+sleep 7
+chk "C: charge 电池温度不可读立即撤销伪装" "$(val "$(z thermal_zone0)/temp")" "36000"
+has "C: charge 失读撤销记 W [thermal]" "W \\[thermal\\] .*充电电池伪装：电池真实温度不可读" "$BASE/data/log.txt"
+sleep 6
+_fc_cnt=$(grep -ac "充电电池伪装：电池真实温度不可读" "$BASE/data/log.txt")
+chk "C: charge 持续失读仅告警一次不刷屏" "$_fc_cnt" "1"
+daemon_stop
+
+setup
+state static 30
+printf 'batt_spoof=30\n' >>"$BASE/data/state.conf"
+printf '36000\n' >"$ROOT/sys/class/power_supply/battery/temp"
+printf '36000\n' >"$(z thermal_zone0)/temp"
+screen_on
+daemon_start
+sleep 6
+chk "C: fail-closed 前置手动 batt_spoof=30 在位" "$(val "$(z thermal_zone0)/temp")" "30000"
+rm -f "$ROOT/sys/class/power_supply/battery/temp"
+sleep 7
+chk "C: 手动模式电池温度文件缺失立即撤销伪装" "$(val "$(z thermal_zone0)/temp")" "36000"
+has "C: 手动模式失读撤销记 W [thermal]" "W \\[thermal\\] .*电池伪装：电池真实温度不可读" "$BASE/data/log.txt"
+daemon_stop
+
+# 37d. uevent 解析 POWER_SUPPLY_TEMP=350 与 TEMP=360
+setup
+state static 30
+rm -rf "$(z thermal_zone0)"
+rm -f "$ROOT/sys/class/power_supply/battery/temp"
+printf 'POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TEMP=350\n' >"$ROOT/sys/class/power_supply/battery/uevent"
+out=$(run once)
+echo "$out" | grep -q 'real=35' && ok "C: uevent POWER_SUPPLY_TEMP=350 读作 35℃" || bad "C: POWER_SUPPLY_TEMP 解析错：$out"
+printf 'TEMP=360\n' >"$ROOT/sys/class/power_supply/battery/uevent"
+out=$(run once)
+echo "$out" | grep -q 'real=36' && ok "C: uevent TEMP=360 读作 36℃" || bad "C: TEMP 解析错：$out"
+
+# 37e. ufcs_t 上界收紧至 55℃（60 超界回退 42℃）
+setup
+state charge 30
+printf 'ufcs_t=60\n' >>"$BASE/data/state.conf"
+mkdir -p "$ROOT/proc/oplus-votable/UFCS_CURR" \
+         "$ROOT/sys/class/oplus_mms/ufcs"
+printf '0\n'       >"$ROOT/sys/class/oplus_mms/ufcs/item_id"
+printf '1\n'       >"$ROOT/sys/class/oplus_mms/ufcs/data"
+printf '1500000\n' >"$ROOT/proc/oplus-votable/UFCS_CURR/force_val"
+printf '0\n'       >"$ROOT/proc/oplus-votable/UFCS_CURR/force_active"
+printf '8850000\n' >"$ROOT/sys/class/power_supply/usb/voltage_now"
+printf '7600000\n' >"$ROOT/sys/class/power_supply/battery/voltage_now"
+printf '43000\n'   >"$ROOT/sys/class/power_supply/battery/temp"
+screen_on
+daemon_start
+sleep 4
+chk "C: ufcs_t=60 超界回退 42℃，43℃ 不接管 UFCS" "$(val "$ROOT/proc/oplus-votable/UFCS_CURR/force_active")" "0"
 daemon_stop
 
 echo

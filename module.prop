@@ -1,8 +1,8 @@
 id=quickcharge
 name=Quick Charge
-version=3.1.32-c
-versionCode=3013200
+version=3.1.33-c
+versionCode=3013300
 channel=c
-author=Xiaohao
+author=Xiaohao（dkgks修改版）
 updateJson=https://github.com/dkgks/QuickCharge-C/releases/latest/download/update.json
 description=QC·欧加真温控与充电改写

@@ -7,10 +7,12 @@ case "$SD_DATA" in ""|/|/data|/data/adb|/data/adb/) SD_DATA=/data/adb/quickcharg
 SD_MOUNTS="$SD_DATA/mounts.list"
 SD_RUN="$SD_DATA/run"
 
-MODDIR=""
-read -r MODDIR 2>/dev/null <"$SD_DATA/moddir"
-if [ -z "$MODDIR" ] || [ ! -d "$MODDIR/files" ]; then
-    MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
+MODDIR="${SD_MODDIR:-}"
+if [ -z "$MODDIR" ]; then
+    read -r MODDIR 2>/dev/null <"$SD_DATA/moddir"
+    if [ -z "$MODDIR" ] || [ ! -d "$MODDIR/files" ]; then
+        MODDIR=$(cd "${0%/*}" 2>/dev/null && pwd)
+    fi
 fi
 
 pid=""
@@ -34,6 +36,13 @@ case "$pid" in
         ;;
 esac
 rm -rf "$SD_RUN/daemon.lock" "$SD_RUN/daemon.pid" 2>/dev/null
+
+# pid 文件可能丢失或损坏，按模块路径兜底清理残留守护（防误伤其它模块）
+if [ -n "$MODDIR" ] && [ "$MODDIR" != "/" ] && command -v pkill >/dev/null 2>&1; then
+    pkill -TERM -f "$MODDIR/service.sh" 2>/dev/null
+    pkill -TERM -f "$MODDIR/files/qcmon" 2>/dev/null
+    pkill -TERM -f "$MODDIR/bin/qcmon" 2>/dev/null
+fi
 
 unmount_one() {
     [ -n "$1" ] || return 0

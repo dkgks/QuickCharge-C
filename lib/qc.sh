@@ -714,7 +714,11 @@ _st_hz_prev_min=""
 _st_hz_hard=""
 _st_hz_prev_mcfr=""
 _st_power_scale=""
+_st_cells_mode=""
 _st_batt_spoof=""
+_st_batt_stop=""
+_st_batt_stop_chg=""
+_st_hot_cutoff=""
 _st_shell_temp_manual=""
 _st_chg_unlock=""
 _st_overrides_off=""
@@ -731,13 +735,14 @@ sd_state_load() {
     _st_curve_offset=""
     _st_log_level=""; _st_tick=""; _st_defrev=""
     _st_hz=""; _st_hz_prev_peak=""; _st_hz_prev_min=""; _st_hz_hard=""; _st_hz_prev_mcfr=""; _st_power_scale=""
-    _st_cells_mode=""; _st_batt_spoof=""; _st_hot_cutoff=""
+    _st_cells_mode=""; _st_batt_spoof=""; _st_batt_stop=""; _st_batt_stop_chg=""; _st_hot_cutoff=""
     _st_shell_temp_manual=""; _st_chg_unlock=""; _st_overrides_off=""; _st_overrides_manual=""
     _st_ufcs_auto=""; _st_ufcs_mv=""; _st_ufcs_t=""
     _st_ovp_guard=""; _st_ovp_mv=""
     [ -f "$SD_STATE" ] || { _st_log_level=2; _sd_lv=2; return 0; }
     local k v
-    while IFS='=' read -r k v; do
+    while IFS='=' read -r k v || [ -n "$k" ]; do
+        v=${v%"$SD_CR"}
         case "$k" in
             ''|*[!a-z_]*) continue ;;
             log_level) _st_log_level=$v ;;
@@ -769,6 +774,8 @@ sd_state_get() {
         power_scale)    printf '%s' "${_st_power_scale:-${2:-100}}" ;;
         cells_mode)     printf '%s' "${_st_cells_mode:-${2:-auto}}" ;;
         batt_spoof)     printf '%s' "${_st_batt_spoof:-${2:-off}}" ;;
+        batt_stop)      printf '%s' "${_st_batt_stop:-${2:-44}}" ;;
+        batt_stop_chg)  printf '%s' "${_st_batt_stop_chg:-${2:-40}}" ;;
         hot_cutoff)     printf '%s' "${_st_hot_cutoff:-${2:-off}}" ;;
         chg_unlock)     printf '%s' "${_st_chg_unlock:-${2:-0}}" ;;
         shell_temp_manual) printf '%s' "${_st_shell_temp_manual:-${2:-0}}" ;;
@@ -784,20 +791,25 @@ sd_state_get() {
 }
 
 sd_state_set() {
-    local k="$1" v="$2" _wrote=0
+    local k="$1" v="$2" _wrote=0 _src=/dev/null
     [ "$_sd_st_loaded" = 1 ] || sd_state_load
     case "$k" in
         ''|*[!a-z_]*) return 1 ;;
         log_level) case "$v" in 0|off) v=0 ;; *) v=2 ;; esac ;;
     esac
-    [ -f "$SD_STATE" ] || : >"$SD_STATE"
+    mkdir -p "$SD_DATA" 2>/dev/null
 
     local _lk="$SD_DATA/.state.lock" _i=0 _tmp _locked=0 _lp="" _op=""
     while [ "$_i" -lt 40 ]; do
         if mkdir "$_lk" 2>/dev/null; then
-            printf '%s\n' "$$" >"$_lk/pid" 2>/dev/null
-            _locked=1
-            break
+            if printf '%s\n' "$$" >"$_lk/pid" 2>/dev/null; then
+                _locked=1
+                break
+            fi
+            rm -f "$_lk/pid" 2>/dev/null
+            rmdir "$_lk" 2>/dev/null
+            sd_warn state "写入 state.conf 锁 pid 失败，跳过写入 $k"
+            return 1
         fi
         _lp=""
         read -r _lp 2>/dev/null <"$_lk/pid"
@@ -811,8 +823,13 @@ sd_state_set() {
                 ;;
             *)
                 if [ "$_lp" -gt 1 ] && ! kill -0 "$_lp" 2>/dev/null; then
-                    rm -f "$_lk/pid" 2>/dev/null
-                    rmdir "$_lk" 2>/dev/null
+                    _op=""
+                    read -r _op 2>/dev/null <"$_lk/pid"
+                    _op=${_op%"$SD_CR"}
+                    if [ "$_op" = "$_lp" ]; then
+                        rm -f "$_lk/pid" 2>/dev/null
+                        rmdir "$_lk" 2>/dev/null
+                    fi
                     _i=$((_i + 1))
                     continue
                 fi
@@ -826,15 +843,19 @@ sd_state_set() {
         return 1
     fi
 
-    if grep -q "^$k=" "$SD_STATE" 2>/dev/null; then
-        _tmp="$SD_STATE.t.$$"
-        if awk -v k="$k" -v v="$v" 'BEGIN{FS="="} $1==k{print k"="v;next}{print}' \
-                "$SD_STATE" >"$_tmp" 2>/dev/null && [ -s "$_tmp" ]; then
-            mv -f "$_tmp" "$SD_STATE" 2>/dev/null && _wrote=1
-        fi
-        rm -f "$_tmp" 2>/dev/null
+    _tmp="$SD_STATE.t.$$"
+    [ ! -e "$SD_STATE" ] || _src=$SD_STATE
+    if [ "$_src" != /dev/null ] && [ ! -f "$_src" ]; then
+        _wrote=0
+    elif QC_VALUE="$v" awk -F= -v k="$k" '
+        { sub(/\r$/, "") }
+        $1 == k { if (!seen++) print k "=" ENVIRON["QC_VALUE"]; next }
+        { print }
+        END { if (!seen) print k "=" ENVIRON["QC_VALUE"] }
+    ' "$_src" >"$_tmp" 2>/dev/null && [ -s "$_tmp" ] && mv -f "$_tmp" "$SD_STATE" 2>/dev/null; then
+        _wrote=1
     else
-        printf '%s=%s\n' "$k" "$v" >>"$SD_STATE" 2>/dev/null && _wrote=1
+        rm -f "$_tmp" 2>/dev/null
     fi
     if [ "$_locked" = 1 ]; then
         _op=""
@@ -845,7 +866,10 @@ sd_state_set() {
             rmdir "$_lk" 2>/dev/null
         fi
     fi
-    [ "$_wrote" = 1 ] || return 1
+    if [ "$_wrote" != 1 ]; then
+        sd_warn state "写入 state.conf 失败: $k=$v"
+        return 1
+    fi
     case "$k" in
         log_level) _st_log_level=$v; _sd_lv=$v ;;
         *)         eval "_st_$k=\$v" ;;
@@ -865,7 +889,7 @@ sd_state_int() {
 
 sd_state_dump() {
     [ -f "$SD_STATE" ] || { printf 'empty'; return 0; }
-    awk 'BEGIN{FS="=";s=""} $1!=""&&$1!~/^#/{
+    awk 'BEGIN{FS="=";s=""} {sub(/\r$/, "")} $1!=""&&$1!~/^#/{
             if ($1=="log_level" && $2!="0" && $2!="off") $0="log_level=2"
             s=s (s==""?"":" ") $0 } END{print (s==""?"empty":s)}' \
         "$SD_STATE" 2>/dev/null
@@ -1267,9 +1291,10 @@ sd_batt_temp_v() {
     done
     for p in $SD_BATT_UEVENT_NODES; do
         [ -f "$p" ] || continue
-        while read -r line; do
+        while IFS= read -r line || [ -n "$line" ]; do
+            line=${line%"$SD_CR"}
             case "$line" in
-                TEMP=*) _sd_batt_temp_norm "${line#TEMP=}" && return 0 ;;
+                TEMP=*|POWER_SUPPLY_TEMP=*) _sd_batt_temp_norm "${line#*=}" && return 0 ;;
             esac
         done <"$p"
     done
@@ -2462,18 +2487,47 @@ _sd_batt_sp_last=""
 _sd_batt_sp_on=0
 _sd_charge_batt_sp=0
 _sd_charge_batt_hot=0
+_sd_batt_sp_hot=0
 _sd_batt_sp_real=""
 
+_sd_batt_temp_mounted() {
+    local zt="$1" sf="$2" pm="${SD_PROC_MOUNTS:-/proc/mounts}"
+    [ -n "$sf" ] && [ "$sf" -ef "$zt" ] 2>/dev/null && return 0
+    [ -r "$pm" ] && awk -v m="$zt" '$2 == m { f = 1; exit } END { exit(f ? 0 : 1) }' "$pm" 2>/dev/null && return 0
+    return 1
+}
+
 sd_spoof_batt_off() {
-    local e z t n=0
+    local e z t n=0 pending=0
     _sd_zones_ready
     for e in $_sd_zones; do
         z=${e%%:*}
         t=${e#*:}
         sd_zone_in_scope "$t" batt || continue
-        { umount "$z/temp" 2>/dev/null || umount -l "$z/temp" 2>/dev/null; } && n=$((n + 1))
+        sd_spoof_file "$z" || continue
+        if [ ! -e "$z/temp" ]; then
+            pending=1
+            continue
+        fi
+        if _sd_batt_temp_mounted "$z/temp" "$_sd_sf"; then
+            if ! umount "$z/temp" 2>/dev/null && ! umount -l "$z/temp" 2>/dev/null; then
+                pending=1
+                continue
+            fi
+            if _sd_batt_temp_mounted "$z/temp" "$_sd_sf"; then
+                pending=1
+                continue
+            fi
+            n=$((n + 1))
+        fi
         sd_spoof_unlink "$z"
     done
+    if [ "$pending" = 1 ]; then
+        _sd_batt_sp_on=1
+        _sd_batt_sp_last=""
+        sd_warn thermal "电池温区尚未完全恢复，保留记录等待重试"
+        return 1
+    fi
     _sd_batt_sp_last=""
     _sd_batt_sp_on=0
     _sd_charge_batt_sp=0
@@ -2483,30 +2537,46 @@ sd_spoof_batt_off() {
 
 
 sd_charge_batt_spoof() {
-    local want real tgt
+    local want real tgt lim
+    [ "$_sd_st_loaded" = 1 ] || sd_state_load
     [ "${_st_temp_mode:-}" = charge ] || return 0
-    want=$(sd_state_get batt_spoof off)
+    want=${_st_batt_spoof:-off}
     case "$want" in ''|off|0) ;; *) return 0 ;; esac
 
     if ! sd_batt_real_v; then
         _sd_batt_sp_real=""
-        return 0
+        if [ "${_sd_charge_batt_sp:-0}" = 1 ] || [ "${_sd_batt_sp_on:-0}" = 1 ]; then
+            sd_spoof_batt_off || return 1
+            sd_warn thermal "电池真实温度读不到，撤销充电电池温区伪装（交还原厂）"
+        else
+            sd_spoof_batt_off >/dev/null 2>&1
+        fi
+        return 1
     fi
     real=$_sd_rv
     _sd_batt_sp_real=$real
 
+    _sd_clamp "${_st_batt_stop_chg:-40}" 36 50 40
+    lim=$_sd_rv
+
     if [ "$_sd_charge_batt_hot" = 1 ]; then
-        if [ "$real" -le 39 ]; then
+        if [ "$real" -le $((lim - 3)) ]; then
             _sd_charge_batt_hot=0
         else
-            [ "${_sd_charge_batt_sp:-0}" = 1 ] && sd_spoof_batt_off
+            if [ "${_sd_charge_batt_sp:-0}" = 1 ] || [ "${_sd_batt_sp_on:-0}" = 1 ]; then
+                sd_spoof_batt_off || return 1
+                sd_warn thermal "电池真实 ${real}℃ 仍在 ${lim}℃ 滞回区，撤销充电电池温区伪装（降至 $((lim - 3))℃ 恢复）"
+            fi
             return 0
         fi
     fi
 
-    if [ "$real" -ge 42 ]; then
+    if [ "$real" -ge "$lim" ]; then
         _sd_charge_batt_hot=1
-        [ "${_sd_charge_batt_sp:-0}" = 1 ] && sd_spoof_batt_off
+        if [ "${_sd_charge_batt_sp:-0}" = 1 ] || [ "${_sd_batt_sp_on:-0}" = 1 ]; then
+            sd_spoof_batt_off || return 1
+            sd_warn thermal "电池真实 ${real}℃ ≥ ${lim}℃，撤销充电电池温区伪装（降至 $((lim - 3))℃ 恢复）"
+        fi
         return 0
     fi
 
@@ -2530,17 +2600,19 @@ sd_charge_batt_spoof() {
 
 
 sd_batt_sp_guard() {
-    local want
-    want=$(sd_state_get batt_spoof off)
+    local want real lim
+    [ "$_sd_st_loaded" = 1 ] || sd_state_load
+    want=${_st_batt_spoof:-off}
     case "$want" in
         ''|off|0)
             [ "${_st_temp_mode:-}" = charge ] && [ "${_sd_charge_batt_sp:-0}" = 1 ] && return 0
+            _sd_batt_sp_hot=0
             [ "${_sd_batt_sp_on:-0}" = 1 ] && sd_spoof_batt_off
             return 0 ;;
-        *[!0-9]*) return 0 ;;
+        *[!0-9]*) sd_spoof_batt_off; return 1 ;;
     esac
     [ "$want" -ge 20 ] && [ "$want" -le 45 ] || { sd_spoof_batt_off; return 1; }
-    [ "${_st_temp_mode:-}" = off ] && { sd_spoof_batt_off; return 0; }
+    [ "${_st_temp_mode:-off}" = off ] && { _sd_batt_sp_hot=0; sd_spoof_batt_off; return 0; }
     if [ "${_st_temp_mode:-}" = charge ]; then
         sd_batt_status_v
         case "$_sd_rv" in
@@ -2549,7 +2621,43 @@ sd_batt_sp_guard() {
         esac
     fi
 
-    # 不看真实温度：开着就一直伪装，满速优先。
+    if ! sd_batt_real_v; then
+        _sd_batt_sp_real=""
+        if [ "${_sd_batt_sp_on:-0}" = 1 ]; then
+            sd_spoof_batt_off || return 1
+            sd_warn thermal "电池真实温度读不到，撤销电池温区伪装（交还原厂）"
+        else
+            sd_spoof_batt_off >/dev/null 2>&1
+        fi
+        return 1
+    fi
+    real=$_sd_rv
+    _sd_batt_sp_real=$real
+
+    _sd_clamp "${_st_batt_stop:-44}" 36 50 44
+    lim=$_sd_rv
+
+    if [ "$_sd_batt_sp_hot" = 1 ]; then
+        if [ "$real" -le $((lim - 3)) ]; then
+            _sd_batt_sp_hot=0
+        else
+            if [ "${_sd_batt_sp_on:-0}" = 1 ]; then
+                sd_spoof_batt_off || return 1
+                sd_warn thermal "电池真实 ${real}℃ 仍在 ${lim}℃ 滞回区，撤销电池温区伪装（降至 $((lim - 3))℃ 恢复）"
+            fi
+            return 0
+        fi
+    fi
+
+    if [ "$real" -ge "$lim" ]; then
+        _sd_batt_sp_hot=1
+        if [ "${_sd_batt_sp_on:-0}" = 1 ]; then
+            sd_spoof_batt_off || return 1
+            sd_warn thermal "电池真实 ${real}℃ ≥ ${lim}℃，撤销电池温区伪装（降至 $((lim - 3))℃ 恢复）"
+        fi
+        return 0
+    fi
+
     [ "$want" = "$_sd_batt_sp_last" ] && [ "${_sd_batt_sp_on:-0}" = 1 ] && return 0
     if sd_spoof_apply batt "$want" >/dev/null 2>&1; then
         _sd_batt_sp_last=$want
@@ -2563,8 +2671,9 @@ _sd_hot_cut=0
 
 sd_hot_cutoff_chk() {
     local lim real=""
-    [ "$(sd_state_get temp_mode off)" = off ] && { _sd_hot_cut=0; return 1; }
-    lim=$(sd_state_get hot_cutoff off)
+    [ "$_sd_st_loaded" = 1 ] || sd_state_load
+    [ "${_st_temp_mode:-off}" = off ] && { _sd_hot_cut=0; return 1; }
+    lim=${_st_hot_cutoff:-off}
     case "$lim" in ''|off|*[!0-9]*) _sd_hot_cut=0; return 1 ;; esac
     [ "$lim" -ge 42 ] && [ "$lim" -le 55 ] || { _sd_hot_cut=0; return 1; }
 
@@ -3984,7 +4093,8 @@ sd_scr_release() {
 
 
 sd_scr_state() {
-    [ "$(sd_state_get temp_mode off)" = off ] && { printf 'disabled'; return 0; }
+    [ "$_sd_st_loaded" = 1 ] || sd_state_load
+    [ "${_st_temp_mode:-off}" = off ] && { printf 'disabled'; return 0; }
     if [ -f "$SD_SCR_FAIL" ]; then
         if sd_scr_node || sd_scr_fcc_node; then
             rm -f "$SD_SCR_FAIL" 2>/dev/null
@@ -4003,7 +4113,7 @@ sd_scr_state() {
 sd_scr_tick() {
     local mode bt rc key hot_lim now
     [ "$_sd_st_loaded" = 1 ] || sd_state_load
-    mode=$(sd_state_get temp_mode off)
+    mode=${_st_temp_mode:-off}
 
     if [ "$mode" = off ]; then
         if sd_scr_active; then
@@ -4179,6 +4289,7 @@ sd_charge_tick() {
         *)
             sd_shell_emul 0
             [ "${_sd_charge_batt_sp:-0}" = 1 ] && sd_spoof_batt_off
+            _sd_charge_batt_hot=0
             _sd_last_cur=""
             _sd_last_out=0
             _sd_last_lim=""
@@ -4236,7 +4347,8 @@ sd_cool_node() {
 sd_pwr_cause() {
     local cool="${1:-}" mode ma
     _sd_pwr_cause=""
-    mode=$(sd_state_get temp_mode off)
+    [ "$_sd_st_loaded" = 1 ] || sd_state_load
+    mode=${_st_temp_mode:-off}
     case "$mode" in off|'') _sd_pwr_cause=spoof_off; return 0 ;; esac
     case "$cool" in
         ''|*[!0-9]*) _sd_pwr_cause=unknown; return 0 ;;
@@ -4274,7 +4386,7 @@ sd_pwr_brief() {
     [ "${_sd_batt_sp_on:-0}" = 1 ] && [ -n "${_sd_batt_sp_last:-}" ] && bs=$_sd_batt_sp_last
     printf 'cool=%s cause=%s shell=%s/%s batt=%s/%s' \
         "$cool" "${_sd_pwr_cause:-?}" \
-        "$(sd_state_get shell_temp 30)" "${_sd_sh_st_max:-${_sd_sh_max:-?}}" \
+        "${_st_shell_temp:-30}" "${_sd_sh_st_max:-${_sd_sh_max:-?}}" \
         "${br:-?}" "$bs"
 }
 
@@ -4316,7 +4428,7 @@ sd_cool_tick() {
     if [ "$_sd_pwr_cause" != "$prev_cause" ]; then
         case "$_sd_pwr_cause" in
             spoof_failed)
-                sd_warn charge "壳温没压住，降流是它触发的：target=$(sd_state_get shell_temp 30)℃ 实测=${_sd_sh_st_max:-?}℃ reason=${_sd_sh_st_why:-?}" ;;
+                sd_warn charge "壳温没压住，降流是它触发的：target=${_st_shell_temp:-30}℃ 实测=${_sd_sh_st_max:-?}℃ reason=${_sd_sh_st_why:-?}" ;;
             low_power)
                 sd_warn charge "cool_down=1 = ColorOS 的「仅 10W 充电」开关被打开，与温度无关；关掉它才会恢复" ;;
             odd)
@@ -4351,9 +4463,9 @@ _sd_uf_d=""
 _sd_uf_u=""
 _sd_uf_next=0
 
-sd_uf_auto() { [ "$(sd_state_get ufcs_auto 1)" = 0 ] && return 1; return 0; }
-sd_uf_mv()   { sd_state_int ufcs_mv 4400 4000 4600; }
-sd_uf_tmax() { sd_state_int ufcs_t 42 36 60; }
+sd_uf_auto() { [ "$_sd_st_loaded" = 1 ] || sd_state_load; [ "${_st_ufcs_auto:-1}" = 0 ] && return 1; return 0; }
+sd_uf_mv()   { [ "$_sd_st_loaded" = 1 ] || sd_state_load; _sd_clamp "${_st_ufcs_mv:-4400}" 4000 4600 4400; printf '%s' "$_sd_rv"; }
+sd_uf_tmax() { [ "$_sd_st_loaded" = 1 ] || sd_state_load; _sd_clamp "${_st_ufcs_t:-42}" 36 55 42; printf '%s' "$_sd_rv"; }
 
 # 节点目录：先试常见名，再按协议+电流关键词白名单模糊扫描，严格排除 DISABLE/VOL/VBUS/EXIT/TEMP。
 sd_uf_locate() {
@@ -4479,7 +4591,8 @@ sd_uf_batt_mv() {
 # 死区 ±50mV，超目标快降（-10 mA/mV，单拍下限 -3000），低于目标温和升流（+0.25 mA/mV，单拍上限 +200），输出限幅 [800, 6000]。
 sd_uf_next() {
     local ma="$1" mv="$2" tgt err raw
-    tgt=$(sd_uf_mv)
+    [ "$_sd_st_loaded" = 1 ] || sd_state_load
+    _sd_clamp "${_st_ufcs_mv:-4400}" 4000 4600 4400; tgt=$_sd_rv
     err=$((tgt - mv))
     if [ "$err" -le 50 ] && [ "$err" -ge -50 ]; then _sd_uf_next=$ma; return 0; fi
     if [ "$err" -lt 0 ]; then
@@ -4609,7 +4722,8 @@ sd_uf_release() {
 }
 
 sd_uf_engage() {
-    local p="$1" orig=0
+    local p="$1" orig=0 rv tmax tgt
+    [ "$_sd_st_loaded" = 1 ] || sd_state_load
     _sd_uf_u=""
     sd_uf_vusb_ok || return 1
     # 高电量区间由原厂按阶段收流，强行接管只会顶压或压低实际电流
@@ -4621,7 +4735,9 @@ sd_uf_engage() {
     fi
     sd_uf_batt_mv || return 1
     sd_batt_real_v || return 1
-    [ "$_sd_rv" -lt "$(sd_uf_tmax)" ] || return 1
+    rv=$_sd_rv
+    _sd_clamp "${_st_ufcs_t:-42}" 36 55 42; tmax=$_sd_rv
+    [ "$rv" -lt "$tmax" ] || return 1
     sd_uf_locate "$p" || return 1
     [ -w "$_sd_uf_d/force_val" ] || return 1
     if ! sd_uf_read "$_sd_uf_d"; then
@@ -4674,17 +4790,20 @@ sd_uf_engage() {
     _sd_uf_clamp=0
     _sd_uf_soft_log_at=0
     rm -f "$SD_UF_SOFT" 2>/dev/null
-    printf '%s %s %s\n' "$p" "$_sd_uf_ma" "$(sd_uf_mv)" >"$SD_UF_STATE" 2>/dev/null
-    sd_info charge "UFCS 接管：协议=$p 起点=${_sd_uf_ma}mA 目标=$(sd_uf_mv)mV"
+    _sd_clamp "${_st_ufcs_mv:-4400}" 4000 4600 4400; tgt=$_sd_rv
+    printf '%s %s %s\n' "$p" "$_sd_uf_ma" "$tgt" >"$SD_UF_STATE" 2>/dev/null
+    sd_info charge "UFCS 接管：协议=$p 起点=${_sd_uf_ma}mA 目标=${tgt}mV"
     return 0
 }
 
 sd_uf_tick() {
-    local p rv="" lp="" _lu_orig="" _lu_u="" _sp="" _sma="" _smv="" tgt _sd_uf_warn
+    local p rv="" lp="" _lu_orig="" _lu_u="" _sp="" _sma="" _smv="" tgt _sd_uf_warn tmax
+    [ "$_sd_st_loaded" = 1 ] || sd_state_load
     [ -f "$SD_RUN/ovp.hold" ] && return 0
     sd_proto_forget
     sd_proto_resolve
     p=$_sd_proto
+    _sd_clamp "${_st_ufcs_t:-42}" 36 55 42; tmax=$_sd_rv
 
     if [ -f "$SD_UF_LEASE" ]; then
         read -r lp _lu_orig _lu_u <"$SD_UF_LEASE" 2>/dev/null
@@ -4705,7 +4824,7 @@ sd_uf_tick() {
             return 0
         fi
         rv=$_sd_rv
-        if [ "$rv" -ge "$(sd_uf_tmax)" ]; then
+        if [ "$rv" -ge "$tmax" ]; then
             sd_uf_release "电池 ${rv}℃"
             sd_uf_cool 300
             return 0
@@ -4762,13 +4881,13 @@ sd_uf_tick() {
         sd_uf_batt_mv || return 0
         # 逼近 OVP 软线时不再依赖 P 控制慢降：先压到 1500mA 消除 IR 抬升；
         # 到 ovp_mv-35 附近主动交还 + 60 秒冷却（不写 ovp.hold，避免一次触发锁死到拔线）。
-        _sd_uf_warn=$(sd_state_int ovp_mv 4575 4300 4650)
+        _sd_clamp "${_st_ovp_mv:-4575}" 4300 4650 4575; _sd_uf_warn=$_sd_rv
         if [ "$_sd_uf_mv" -ge $((_sd_uf_warn - 35)) ]; then
             sd_uf_release "端电压 ${_sd_uf_mv}mV 逼近红线"
             sd_uf_cool 60
             return 0
         fi
-        tgt=$(sd_uf_mv)
+        _sd_clamp "${_st_ufcs_mv:-4400}" 4000 4600 4400; tgt=$_sd_rv
         if [ "$_sd_uf_mv" -ge $((tgt + 120)) ] && [ "$_sd_uf_ma" -gt 1500 ]; then
             _sd_uf_ma=1500
             if sd_uf_put "$_sd_uf_d" "$_sd_uf_ma"; then
@@ -4788,7 +4907,6 @@ sd_uf_tick() {
             printf '%s %s %s\n' "$p" "$_sd_uf_ma" "$_sd_uf_mv" >"$SD_UF_STATE" 2>/dev/null
             return 0
         fi
-        tgt=$(sd_uf_mv)
         if [ "$_sd_uf_mv" -lt $((tgt - 80)) ]; then
             if sd_uf_read "$_sd_uf_d"; then
                 if [ "$_sd_uf_val" -lt "$_sd_uf_ma" ]; then
@@ -4819,7 +4937,7 @@ sd_uf_tick() {
     [ "${_sd_screen_on:-1}" = 1 ] || return 0
     sd_batt_real_v || return 0
     rv=$_sd_rv
-    [ "$rv" -ge "$(sd_uf_tmax)" ] && return 0
+    [ "$rv" -ge "$tmax" ] && return 0
     sd_uf_batt_mv || return 0
     sd_uf_cool_ok || return 0
     sd_uf_soft_ok || return 0
@@ -4918,7 +5036,8 @@ sd_unlock_restore() {
 
 sd_unlock_tick() {
     local on p cur pwr n=0 now
-    on=$(sd_state_get chg_unlock 0)
+    [ "$_sd_st_loaded" = 1 ] || sd_state_load
+    on=${_st_chg_unlock:-0}
     if [ "$on" != 1 ]; then
         sd_unlock_restore
         return 0
@@ -5033,6 +5152,7 @@ _sd_cur_ua_locked() {
 }
 
 _sd_cur_ua_lock() {
+    _sd_cur_ua_locked && return 0
     _sd_cur_lock=ua
     if [ -n "${SD_DATA:-}" ]; then
         [ -d "$SD_DATA" ] || mkdir -p "$SD_DATA" 2>/dev/null
@@ -5158,7 +5278,7 @@ sd_chg_input_v() {
 # 而 bcc_parms 仍在更新，所以先问 bcc，再回退 current_now / bms / current_avg。
 sd_chg_current_v() {
     local v abs babs=0 best=0 have=0 _cp=""
-    sd_bcc_parse
+    [ "${1:-}" = sampled ] || sd_bcc_parse
     if [ "$_sd_cell_ok" = 1 ] && [ -n "$_sd_cell_ma" ]; then
         best=$((_sd_cell_ma * 1000))
         case "$best" in ''|*[!0-9-]*) best=0 ;; esac
@@ -5613,14 +5733,14 @@ _sd_ovp_fire() {
 
 sd_ovp_tick() {
     local on mv warn
-
-    on=$(sd_state_get ovp_guard 1)
+    [ "$_sd_st_loaded" = 1 ] || sd_state_load
+    on=${_st_ovp_guard:-1}
     if [ "$on" != 1 ]; then
         [ -f "$SD_OVP_HOLD" ] && rm -f "$SD_OVP_HOLD" 2>/dev/null
         _sd_ovp_n=0
         return 0
     fi
-    warn=$(sd_state_int ovp_mv "$SD_OVP_WARN_DEF" 4300 4650)
+    _sd_clamp "${_st_ovp_mv:-$SD_OVP_WARN_DEF}" 4300 4650 "$SD_OVP_WARN_DEF"; warn=$_sd_rv
 
     if ! sd_usb_present; then
         if [ -f "$SD_OVP_HOLD" ]; then
@@ -5777,11 +5897,31 @@ sd_hz_supported() {
 }
 
 _sd_hz_list() {
-    local f="$SD_RUN/hz.list" v
-    if [ -s "$f" ]; then cat "$f"; return 0; fi
+    local f="$SD_RUN/hz.list" v="" now stamp=0
+    if [ -s "$f" ]; then
+        IFS= read -r v <"$f" 2>/dev/null || :
+        v=${v%"$SD_CR"}
+        printf '%s' "$v"
+        return 0
+    fi
+    _sd_uptime; now=$_sd_rv
+    if [ -f "$f.retry" ]; then
+        read -r stamp <"$f.retry" 2>/dev/null || :
+        stamp=${stamp%"$SD_CR"}
+        case "$stamp" in ''|*[!0-9]*) stamp=0 ;; esac
+        if [ "$now" -gt 0 ] && [ "$now" -ge "$stamp" ] && [ $((now - stamp)) -lt 30 ]; then
+            return 0
+        fi
+    fi
     v=$(sd_hz_supported 2>/dev/null | tr '\n' ' ')
     v=${v% }
-    [ -n "$v" ] && printf '%s' "$v" >"$f" 2>/dev/null
+    [ -d "$SD_RUN" ] || mkdir -p "$SD_RUN" 2>/dev/null
+    if [ -n "$v" ]; then
+        printf '%s' "$v" >"$f" 2>/dev/null
+        rm -f "$f.retry" 2>/dev/null
+    else
+        printf '%s\n' "$now" >"$f.retry" 2>/dev/null
+    fi
     printf '%s' "$v"
 }
 
@@ -5799,12 +5939,13 @@ sd_hz_now() {
 
 sd_hz_want() {
     local v
-    v=$(sd_state_get hz off)
+    [ "$_sd_st_loaded" = 1 ] || sd_state_load
+    v=${_st_hz:-off}
     case "$v" in ''|off|*[!0-9]*) return 1 ;; esac
     printf '%s' "$v"
 }
 
-sd_hz_hard() { [ "$(sd_state_get hz_hard 0)" = "1" ]; }
+sd_hz_hard() { [ "$_sd_st_loaded" = 1 ] || sd_state_load; [ "${_st_hz_hard:-0}" = "1" ]; }
 
 _hz_peak=""
 _hz_min=""
@@ -6070,9 +6211,10 @@ sd_cells_count_v() {
 
 sd_cells_resolve() {
     local v0="${1:-}" v1="${2:-}" raw rest n mode pv=""
+    [ "$_sd_st_loaded" = 1 ] || sd_state_load
     _sd_cell_src=default
     _sd_rv=1
-    mode=$(sd_state_get cells_mode auto)
+    mode=${_st_cells_mode:-auto}
     case "$mode" in
         1) _sd_rv=1; _sd_cell_src=manual; return 0 ;;
         2) _sd_rv=2; _sd_cell_src=manual; return 0 ;;
@@ -6093,7 +6235,7 @@ sd_cells_resolve() {
         return 0
     fi
     pv=""
-    sd_ps_attr_v voltage_now && pv=$_sd_rv
+    if [ "$#" -ge 3 ]; then pv=$3; else sd_ps_attr_v voltage_now && pv=$_sd_rv; fi
     case "$pv" in ''|*[!0-9]*) pv="" ;; esac
     if [ -n "$pv" ]; then
         [ "$pv" -ge 100000 ] && pv=$((pv / 1000))
@@ -6135,49 +6277,57 @@ sd_volt_pack() {
 # 面板要的是平均功率，取最近 5 次的中值既能压住脉动，又不会掩盖真实降档（2 个采样就跟上）。
 # 充电/放电切换时旧样本全部作废，避免插拔瞬间的中值被两组数据掺在一起。
 sd_power_median() {
-    local raw="$1" code="$2" now t c v tmp n sorted mid
+    local raw="$1" code="$2" now t c v tmp a='' b='' d='' e='' sorted='' out n=0 i inserted
     _sd_rv=""
-    case "$raw" in ''|*[!0-9-]*) return 1 ;; esac
+    case "${raw#-}" in ''|*[!0-9]*) return 1 ;; esac
     _sd_now; now=$_sd_rv
-    tmp="$SD_RUN/power.tmp.$$"
-    : >"$tmp" 2>/dev/null || return 1
     if [ -f "$SD_PWR_HIST" ]; then
         while read -r t c v; do
-            case "$t" in ''|*[!0-9]*) continue ;; esac
             [ "$c" = "$code" ] || continue
-            case "$v" in ''|*[!0-9-]*) continue ;; esac
+            case "$t" in ''|*[!0-9]*) continue ;; esac
+            case "${v#-}" in ''|*[!0-9]*) continue ;; esac
             # 时间戳必须落在最近 60 秒内。开机后 RTC 才校准的机器时钟会往回跳，
             # 只做 now-t<=60 会把"未来"的旧样本一直留在窗口里。
             [ "$t" -le "$now" ] && [ "$t" -ge $((now - 60)) ] || continue
-            printf '%s %s %s\n' "$t" "$c" "$v"
-        done <"$SD_PWR_HIST" >>"$tmp" 2>/dev/null
+            a=$b; b=$d; d=$e; e="$t $code $v"
+        done <"$SD_PWR_HIST"
     fi
-    printf '%s %s %s\n' "$now" "$code" "$raw" >>"$tmp"
-
-    n=$(wc -l <"$tmp" 2>/dev/null | tr -d ' \t')
-    case "$n" in ''|*[!0-9]*) n=0 ;; esac
-    # 只留最近 5 条
-    if [ "$n" -gt 5 ]; then
-        sed -n "$((n - 4)),\$p" "$tmp" >"$tmp.2" 2>/dev/null && mv "$tmp.2" "$tmp"
-        n=5
+    [ -d "$SD_RUN" ] || mkdir -p "$SD_RUN" 2>/dev/null
+    tmp="$SD_RUN/power.tmp.$$"
+    if ! {
+        for i in "$a" "$b" "$d" "$e" "$now $code $raw"; do
+            [ -n "$i" ] || continue
+            printf '%s\n' "$i" || exit 1
+        done
+    } >"$tmp" 2>/dev/null; then
+        rm -f "$tmp" 2>/dev/null
+        return 1
     fi
-    mv "$tmp" "$SD_PWR_HIST" 2>/dev/null || rm -f "$tmp" 2>/dev/null
-
-    if [ "$n" -lt 3 ]; then _sd_rv="$raw"; return 0; fi
-    sorted=$(sed -n 's/^[0-9]* [0-9]* //p' "$SD_PWR_HIST" 2>/dev/null | sort -n)
-    n=$(printf '%s' "$sorted" | grep -c . 2>/dev/null)
-    case "$n" in ''|*[!0-9]*) n=0 ;; esac
-    [ "$n" -ge 3 ] || { _sd_rv="$raw"; return 0; }
-    mid=$(( (n + 1) / 2 ))
-    _sd_rv=$(printf '%s\n' "$sorted" | sed -n "${mid}p")
-    [ -n "$_sd_rv" ] || _sd_rv="$raw"
+    mv -f "$tmp" "$SD_PWR_HIST" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
+    for i in "$a" "$b" "$d" "$e" "$now $code $raw"; do
+        [ -n "$i" ] || continue
+        v=${i##* }; out=''; inserted=0
+        for t in $sorted; do
+            if [ "$inserted" = 0 ] && [ "$v" -lt "$t" ]; then out="$out $v"; inserted=1; fi
+            out="$out $t"
+        done
+        [ "$inserted" = 1 ] || out="$out $v"
+        sorted=$out; n=$((n + 1))
+    done
+    set -- $sorted
+    case "$n" in
+        5)   _sd_rv=$3 ;;
+        3|4) _sd_rv=$2 ;;
+        *)   _sd_rv=$raw ;;
+    esac
     return 0
 }
 
 
 sd_power_json() {
-    local c mv w st cap t ma src=ps cells=1 babs scale
-    local v0 v1 bv pv ma_raw="" w_raw="" pw_code=0
+    local c="" mv="" w="" st cap t ma="" src=ps cells=1 babs scale
+    local v0 v1 bv pv vv ma_raw="" w_raw="" pw_code=0
+    [ "$_sd_st_loaded" = 1 ] || sd_state_load
 
     st=""
     sd_ps_attr_v status && st=$_sd_rv
@@ -6210,7 +6360,7 @@ sd_power_json() {
         fi
     else
         c=""
-        local vv=""
+        vv=""
         sd_ps_attr_v voltage_now && vv=$_sd_rv
         case "$vv" in ''|*[!0-9]*) vv="" ;; esac
         if [ -n "$vv" ]; then
@@ -6220,7 +6370,7 @@ sd_power_json() {
     fi
 
     if [ "$src" = ps ]; then
-        sd_cells_resolve
+        sd_cells_resolve "" "" "$mv"
         cells=$_sd_rv
         if [ -n "$mv" ]; then
             sd_volt_pack "$mv" "$cells"
@@ -6236,7 +6386,7 @@ sd_power_json() {
         fi
     fi
 
-    if [ "$src" = ps ] && sd_chg_current_v; then
+    if [ "$src" = ps ] && sd_chg_current_v sampled; then
         c=$((_sd_rv / 1000))
     fi
 
@@ -6245,7 +6395,7 @@ sd_power_json() {
             Not\ charging|*Discharging*) [ "$c" -gt 0 ] && c=$((-c)) ;;
             *Charging*|Full)             [ "$c" -lt 0 ] && c=$((-c)) ;;
         esac
-        scale=$(sd_state_int power_scale 100 50 200)
+        _sd_clamp "${_st_power_scale:-100}" 50 200 100; scale=$_sd_rv
         [ "$scale" -ne 100 ] && c=$((c * scale / 100))
         ma=$c
         ma_raw=$c
@@ -6255,11 +6405,20 @@ sd_power_json() {
     fi
 
     w=""
+    w_raw=""
     if [ -n "$ma" ] && [ -n "$mv" ]; then
-        w=$(awk -v a="$ma" -v b="$mv" 'BEGIN { printf "%.2f", (a < 0 ? -a : a) * b / 1000000 }')
-    fi
-    if [ -n "$ma_raw" ] && [ -n "$mv" ]; then
-        w_raw=$(awk -v a="$ma_raw" -v b="$mv" 'BEGIN { printf "%.2f", (a < 0 ? -a : a) * b / 1000000 }')
+        local aa=${ma#-} cc=${ma_raw#-} ab="" cb=""
+        if [ "$aa" -le 40000 ] && [ "$cc" -le 40000 ] && [ "$mv" -le 20000 ]; then
+            ab=$((aa * mv)); cb=$((cc * mv))
+        fi
+        if [ -n "$ab" ] && [ $((ab % 10000)) -ne 5000 ] && [ $((cb % 10000)) -ne 5000 ]; then
+            ab=$(((ab + 5000) / 10000)); cb=$(((cb + 5000) / 10000))
+            w="$((ab / 100)).$((ab / 10 % 10))$((ab % 10))"
+            w_raw="$((cb / 100)).$((cb / 10 % 10))$((cb % 10))"
+        else
+            w=$(awk -v a="$ma" -v b="$mv" -v c="$ma_raw" 'BEGIN {printf "%.2f:%.2f",(a<0?-a:a)*b/1000000,(c<0?-c:c)*b/1000000}')
+            w_raw=${w#*:}; w=${w%:*}
+        fi
     fi
 
     case "$t" in ''|*[!0-9]*) t="" ;; esac
@@ -6268,7 +6427,26 @@ sd_power_json() {
     case "$cap" in ''|*[!0-9]*) cap="" ;; esac
     case "$st" in *\"*|*\\*) st="" ;; esac
 
-    sd_plat_resolve
+    local cached_plat="" stamp=0 up
+    _sd_uptime; up=$_sd_rv
+    if [ -z "$_sd_plat" ] && [ -f "$SD_RUN/power.plat" ]; then
+        read -r cached_plat stamp <"$SD_RUN/power.plat" 2>/dev/null || :
+        cached_plat=${cached_plat%"$SD_CR"}
+        stamp=${stamp%"$SD_CR"}
+        case "$stamp" in ''|*[!0-9]*) stamp=0 ;; esac
+        case "$cached_plat" in
+            mtk|qcom) _sd_plat=$cached_plat ;;
+            other)
+                if [ "$up" -gt 0 ] && [ "$up" -ge "$stamp" ] && [ $((up - stamp)) -lt 60 ]; then
+                    _sd_plat=other
+                fi ;;
+        esac
+    fi
+    if [ -z "$_sd_plat" ]; then
+        sd_plat_resolve
+        [ -d "$SD_RUN" ] || mkdir -p "$SD_RUN" 2>/dev/null
+        printf '%s %s\n' "$_sd_plat" "$up" >"$SD_RUN/power.plat" 2>/dev/null
+    fi
 
     # 不再输出 protocol：面板 2.9.67 起就不显示，"未接充电器"由 status 判断。
     printf '{"ma":%s,"mv":%s,"w":%s,"wr":%s,"status":"%s","cap":%s,"temp":%s,"cells":%s,"cells_src":"%s","src":"%s","plat":"%s"}\n' \
@@ -6306,13 +6484,13 @@ sd_desc_text() {
     n=0
     if { sd_nm_active || sd_mm_active; } && [ -s "$SD_NM_LIST" ]; then
         n=$(wc -l <"$SD_NM_LIST" 2>/dev/null | tr -d ' ')
-    else
-        n=$(sort -u "$SD_MOUNTS" 2>/dev/null | wc -l | tr -d ' ')
+    elif [ -s "$SD_MOUNTS" ]; then
+        n=$(awk '!s[$0]++{n++} END{print n+0}' "$SD_MOUNTS" 2>/dev/null)
     fi
     case "$n" in ''|*[!0-9]*) n=0 ;; esac
     if [ "$n" -gt 0 ]; then
         t="$t · 配置 $n 项"
-    elif [ "$(sd_state_get overrides_off 0)" = 1 ]; then
+    elif [ "${_st_overrides_off:-0}" = 1 ]; then
         t="$t · 配置关闭"
     elif [ -f "$SD_BUILT" ]; then
         t="$t · 无对应配置"

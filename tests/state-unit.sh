@@ -162,6 +162,19 @@ SD_DATA=$BASE/data SD_MODDIR=$BASE/mod SD_NO_DAEMON=1 SD_ZONE_GLOB="$BASE/nozone
 chk "core off 后 core_temp=off 且保留 noncore_temp=42" \
     "$(run_sh 'printf "%s:%s" "$(sd_state_get core_temp)" "$(sd_state_get noncore_temp)"')" "off:42"
 
+# 15) v3.1.33：sd_state_load 无换行末行/CRLF + sd_state_set 原子写回不损坏反斜杠/不拼接末行 + batt_stop 默认值
+setup
+printf 'temp_mode=static\r\nshell_temp=28' >"$BASE/data/state.conf"
+chk "sd_state_load 兼容 CRLF 与无换行末行" \
+    "$(run_sh 'printf "%s:%s:%s:%s" "$(sd_state_get temp_mode)" "$(sd_state_get shell_temp)" "$(sd_state_get batt_stop)" "$(sd_state_get batt_stop_chg)"')" \
+    "static:28:44:40"
+run_sh 'sd_state_set batt_stop 46'
+chk "sd_state_set 追加不与无换行末行拼接" \
+    "$(run_sh 'printf "%s:%s" "$(sd_state_get shell_temp)" "$(sd_state_get batt_stop)"')" "28:46"
+run_sh 'sd_state_set hz_prev_peak '\''a\nb\\c'\'''
+chk "sd_state_set ENVIRON 写回保留原始反斜杠" \
+    "$(run_sh 'sd_state_get hz_prev_peak')" 'a\nb\\c'
+
 stop_daemon
 rm -rf "$BASE" "$MU"
 printf '\n通过 %s，失败 %s\n' "$PASS" "$FAIL"

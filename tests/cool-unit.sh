@@ -993,6 +993,195 @@ grep -q '充满 ' "$BASE/data/log.txt" 2>/dev/null \
     && ! grep -q '插电 .*status=Full' "$BASE/data/log.txt" 2>/dev/null \
     && ok "sd_chg_snapshot Charging->Full 记录「充满」" || bad "sd_chg_snapshot Full 标签异常"
 
+echo "[22] v3.1.33 回归：POWER_SUPPLY_TEMP / state.conf 原子写回 / batt_stop 有界熔断+fail-closed+滞回 / sd_power_median / hz.list 负缓存 / uninstall pkill 守卫"
+# 22a) uevent 同时匹配 POWER_SUPPLY_TEMP= 与 TEMP=（含 CRLF / 无换行）
+setup
+rm -f "$ROOT/ps/battery/temp"
+printf 'POWER_SUPPLY_NAME=battery\r\nPOWER_SUPPLY_TEMP=355' >"$ROOT/ps/battery/uevent"
+chk "sd_batt_temp_v 识别 uevent POWER_SUPPLY_TEMP=355 -> 35" \
+    "$(run_qc 'sd_batt_temp_v && printf "%s" "$_sd_rv"')" "35"
+printf 'TEMP=365' >"$ROOT/ps/battery/uevent"
+chk "sd_batt_temp_v 识别 uevent TEMP=365 -> 36" \
+    "$(run_qc 'sd_batt_temp_v && printf "%s" "$_sd_rv"')" "36"
+
+# 22b) state.conf 原子写回：反斜杠原样保留、无换行末行不拼接、CRLF 剥离、重复键折叠
+setup
+printf 'temp_mode=static\r\ntick=10\r\ntick=12\r\nshell_temp=27' >"$BASE/data/state.conf"
+out_st=$(run_qc '
+    a="${_st_temp_mode}:${_st_shell_temp}"
+    sd_state_set batt_stop 45 || exit 1
+    sd_state_set tick 25 || exit 1
+    sd_state_set hz_prev_peak '\''x\ny\\z'\'' || exit 1
+    sd_state_load
+    tc=$(grep -c "^tick=" "$SD_STATE" 2>/dev/null || echo 0)
+    printf "%s|%s:%s:%s:%s" "$a" "$(sd_state_get shell_temp)" "$(sd_state_get batt_stop)" "$(sd_state_get hz_prev_peak)" "$tc"
+')
+chk "state.conf 原子写回兼容 CRLF/无换行/反斜杠/重复键折叠" "$out_st" 'static:27|27:45:x\ny\\z:1'
+
+# 22c) batt_stop / batt_stop_chg 有界 (36-50) 拒绝 0 及越界，ufcs_t 收紧至 36-55
+setup
+mkdir -p "$BASE/mod"
+ln -sfn "$MOD/lib" "$BASE/mod/lib"
+printf 'id=quickcharge\nname=Quick Charge\nversion=3.1.33\nversionCode=3013301\nauthor=test\ndescription=test\n' >"$BASE/mod/module.prop"
+rc_bs0=0; SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$BASE/mod sh "$MOD/action.sh" batt stop 0 >/dev/null 2>&1 || rc_bs0=$?
+rc_bc0=0; SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$BASE/mod sh "$MOD/action.sh" batt stop_chg 0 >/dev/null 2>&1 || rc_bc0=$?
+rc_bhi=0; SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$BASE/mod sh "$MOD/action.sh" batt stop 51 >/dev/null 2>&1 || rc_bhi=$?
+rc_uf56=0; SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$BASE/mod sh "$MOD/action.sh" ufcs t 56 >/dev/null 2>&1 || rc_uf56=$?
+chk "batt stop 0 / stop_chg 0 / stop 51 / ufcs t 56 全部拒绝" \
+    "$([ "$rc_bs0" -ne 0 ] && [ "$rc_bc0" -ne 0 ] && [ "$rc_bhi" -ne 0 ] && [ "$rc_uf56" -ne 0 ] && echo all_rejected || echo failed)" \
+    "all_rejected"
+
+SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$BASE/mod sh "$MOD/action.sh" batt stop 46 >/dev/null 2>&1
+SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$BASE/mod sh "$MOD/action.sh" batt stop_chg 41 >/dev/null 2>&1
+j_out=$(SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$BASE/mod sh "$MOD/action.sh" json 2>/dev/null)
+echo "$j_out" | grep -q '"batt_stop":46,"batt_stop_chg":41' \
+    && ok "action.sh batt stop/stop_chg 落盘并在 json 暴露" || bad "json 缺 batt_stop/batt_stop_chg: $j_out"
+
+# action.sh batt <t> 在温度失读或已超 batt_stop 时拒绝开启
+setup
+mkdir -p "$BASE/mod"
+ln -sfn "$MOD/lib" "$BASE/mod/lib"
+printf 'id=quickcharge\nname=Quick Charge\nversion=3.1.33\nversionCode=3013301\nauthor=test\ndescription=test\n' >"$BASE/mod/module.prop"
+rm -f "$ROOT/ps/battery/temp"
+rc_unr=0; SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$BASE/mod sh "$MOD/action.sh" batt 30 >/dev/null 2>&1 || rc_unr=$?
+chk "action.sh batt 30 温度不可读拒绝挂载" "$([ "$rc_unr" -ne 0 ] && echo refused || echo allowed)" "refused"
+setb temp 44000
+rc_hot=0; SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$BASE/mod sh "$MOD/action.sh" batt 30 >/dev/null 2>&1 || rc_hot=$?
+chk "action.sh batt 30 实温>=44℃ 拒绝挂载" "$([ "$rc_hot" -ne 0 ] && echo refused || echo allowed)" "refused"
+
+# 22d) sd_charge_batt_spoof：batt_stop_chg=0 回退 40 + 3℃ 滞回 + 温度失读 fail-closed
+setup
+printf 'temp_mode=charge\nshell_temp=30\nbatt_stop_chg=0\nlog_level=2\n' >"$BASE/data/state.conf"
+mkz thermal_zone0 battery 36000 0
+setb temp 38000
+out_chg=$(run_qc '
+    export SD_SPOOF_DIR="$SD_DATA/spoof"
+    mount() { [ "$1" = "-o" ] && cp -f "$3" "$4" || cp -f "$2" "$3"; }
+    umount() { return 0; }
+    sd_charge_batt_spoof; s1="${_sd_batt_sp_on}:${_sd_charge_batt_hot}"
+    printf "40000\n" >"$SD_PS/battery/temp"
+    sd_charge_batt_spoof; s2="${_sd_batt_sp_on}:${_sd_charge_batt_hot}"
+    printf "38000\n" >"$SD_PS/battery/temp"
+    sd_charge_batt_spoof; s3="${_sd_batt_sp_on}:${_sd_charge_batt_hot}"
+    printf "37000\n" >"$SD_PS/battery/temp"
+    sd_charge_batt_spoof; s4="${_sd_batt_sp_on}:${_sd_charge_batt_hot}"
+    rm -f "$SD_PS/battery/temp"
+    sd_charge_batt_spoof || true; s5="${_sd_batt_sp_on}"
+    wc=$(grep -c " W \[thermal\] " "$SD_LOG" 2>/dev/null || echo 0)
+    printf "%s|%s|%s|%s|%s|w=%s" "$s1" "$s2" "$s3" "$s4" "$s5" "$wc"
+')
+chk "sd_charge_batt_spoof 40℃ 熔断 + 38℃ 滞回 + 37℃ 恢复 + 失读 fail-closed" "$out_chg" "1:0|0:1|0:1|1:0|0|w=2"
+
+# 22e) sd_batt_sp_guard：batt_stop=0 回退 44 + 3℃ 滞回 + 温度失读 fail-closed
+setup
+printf 'temp_mode=static\nshell_temp=30\nbatt_spoof=30\nbatt_stop=0\nlog_level=2\n' >"$BASE/data/state.conf"
+mkz thermal_zone0 battery 36000 0
+setb temp 43000
+out_man=$(run_qc '
+    export SD_SPOOF_DIR="$SD_DATA/spoof"
+    mount() { [ "$1" = "-o" ] && cp -f "$3" "$4" || cp -f "$2" "$3"; }
+    umount() { return 0; }
+    sd_batt_sp_guard; s1="${_sd_batt_sp_on}:${_sd_batt_sp_hot}"
+    printf "44000\n" >"$SD_PS/battery/temp"
+    sd_batt_sp_guard; s2="${_sd_batt_sp_on}:${_sd_batt_sp_hot}"
+    printf "42000\n" >"$SD_PS/battery/temp"
+    sd_batt_sp_guard; s3="${_sd_batt_sp_on}:${_sd_batt_sp_hot}"
+    printf "41000\n" >"$SD_PS/battery/temp"
+    sd_batt_sp_guard; s4="${_sd_batt_sp_on}:${_sd_batt_sp_hot}"
+    rm -f "$SD_PS/battery/temp"
+    sd_batt_sp_guard || true; s5="${_sd_batt_sp_on}"
+    wc=$(grep -c " W \[thermal\] " "$SD_LOG" 2>/dev/null || echo 0)
+    printf "%s|%s|%s|%s|%s|w=%s" "$s1" "$s2" "$s3" "$s4" "$s5" "$wc"
+')
+chk "sd_batt_sp_guard 44℃ 熔断 + 42℃ 滞回 + 41℃ 恢复 + 失读 fail-closed" "$out_man" "1:0|0:1|0:1|1:0|0|w=2"
+
+# 22f) sd_spoof_batt_off 解挂失败保留 _sd_batt_sp_on=1 并返回 1，成功解挂后清零
+setup
+mkz thermal_zone0 battery 36000 0
+out_um=$(run_qc '
+    export SD_SPOOF_DIR="$SD_DATA/spoof"
+    mkdir -p "$SD_SPOOF_DIR"
+    printf "30000\n" >"$SD_SPOOF_DIR/thermal_zone0.temp"
+    ln -f "$SD_SPOOF_DIR/thermal_zone0.temp" "'"$ROOT"'/zones/thermal_zone0/temp"
+    _sd_batt_sp_on=1
+    umount() { return 1; }
+    sd_spoof_batt_off; r1=$?; on1=$_sd_batt_sp_on
+    umount() { [ "$1" = "-l" ] && shift; rm -f "$1" && printf "36000\n" >"$1"; return 0; }
+    sd_spoof_batt_off; r2=$?; on2=$_sd_batt_sp_on
+    printf "%s:%s|%s:%s" "$r1" "$on1" "$r2" "$on2"
+')
+chk "sd_spoof_batt_off 解挂失败保状态重试、解挂成功清零" "$out_um" "1:1|0:0"
+
+# 22g) sd_power_median 纯 shell 滑窗排序 + 拒绝 --5 + sd_power_json 整数定点功率与平台缓存
+setup
+out_pm=$(run_qc '
+    sd_power_median "--5" 1 && rbad=ok || rbad=rej
+    sd_power_median 5000 1; sd_power_median 1000 1; sd_power_median 3000 1; sd_power_median 4000 1; sd_power_median 2000 1
+    m5=$_sd_rv
+    sd_power_median -500 0; sd_power_median -100 0; sd_power_median -300 0
+    mneg=$_sd_rv
+    printf "%s:%s:%s" "$rbad" "$m5" "$mneg"
+')
+chk "sd_power_median 拒绝 --5 且 5 点/负值中值准确" "$out_pm" "rej:3000:-300"
+
+setup
+printf 'Charging\n' >"$ROOT/ps/battery/status"
+printf '4000000\n' >"$ROOT/ps/battery/voltage_now"
+printf -- '-3000000\n' >"$ROOT/ps/battery/current_now"
+pj=$(run_qc 'SD_UPTIME=200 sd_power_json')
+echo "$pj" | grep -q '"w":12.00,"wr":12.00' && [ -s "$BASE/data/run/power.plat" ] \
+    && ok "sd_power_json 整数定点输出 12.00W 并写 power.plat 缓存" || bad "sd_power_json 异常: $pj"
+
+# 22h) _sd_hz_list 30s 负缓存 (hz.list.retry)
+setup
+out_hz=$(run_qc '
+    sd_hz_supported() {
+        local c=0
+        [ -f "$SD_RUN/hz.cnt" ] && read -r c <"$SD_RUN/hz.cnt"
+        printf "%s\n" "$((c + 1))" >"$SD_RUN/hz.cnt"
+        return 0
+    }
+    SD_UPTIME=100 _sd_hz_list >/dev/null
+    c1=$(cat "$SD_RUN/hz.cnt")
+    SD_UPTIME=110 _sd_hz_list >/dev/null
+    c2=$(cat "$SD_RUN/hz.cnt")
+    SD_UPTIME=131 _sd_hz_list >/dev/null
+    c3=$(cat "$SD_RUN/hz.cnt")
+    printf "%s:%s:%s" "$c1" "$c2" "$c3"
+')
+chk "_sd_hz_list 失败写 hz.list.retry，30s 内命中负缓存、过期重探" "$out_hz" "1:1:2"
+
+# 22i) uninstall.sh 路径限定 pkill 兜底与 MODDIR=/ 防护
+setup
+mkdir -p "$BASE/fakebin" "$BASE/fakemod/files" "$BASE/data/run"
+cat >"$BASE/fakebin/pkill" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$FAKE_PKILL_LOG"
+exit 0
+EOF
+chmod +x "$BASE/fakebin/pkill"
+FAKE_PKILL_LOG="$BASE/pkill_root.log" SD_DATA="$BASE/data" SD_MODDIR="/" SD_SPOOF_DIR="$BASE/none" \
+    PATH="$BASE/fakebin:$PATH" sh "$MOD/uninstall.sh" >/dev/null 2>&1
+chk "uninstall.sh MODDIR=/ 拦截 pkill 不误杀" "$(test -s "$BASE/pkill_root.log" && echo called || echo blocked)" "blocked"
+
+mkdir -p "$BASE/data/run"
+FAKE_PKILL_LOG="$BASE/pkill_mod.log" SD_DATA="$BASE/data" SD_MODDIR="$BASE/fakemod" SD_SPOOF_DIR="$BASE/none" \
+    PATH="$BASE/fakebin:$PATH" sh "$MOD/uninstall.sh" >/dev/null 2>&1
+grep -q -- "-TERM -f $BASE/fakemod/service.sh" "$BASE/pkill_mod.log" 2>/dev/null \
+    && grep -q -- "-TERM -f $BASE/fakemod/bin/qcmon" "$BASE/pkill_mod.log" 2>/dev/null \
+    && ok "uninstall.sh 按 MODDIR 路径兜底 pkill 清理守护" || bad "uninstall.sh pkill 未按路径触发: $(cat "$BASE/pkill_mod.log" 2>/dev/null)"
+
+# 22j) 底线不变量静态检查
+for _bad in 'cool_unlock' 'boost_ma' 'sd_set_update_check' 'XiaohaoQvQ/QuickCharge/releases'; do
+    if grep -q "$_bad" "$MOD/lib/qc.sh" "$MOD/action.sh" "$MOD/service.sh" "$MOD/uninstall.sh" 2>/dev/null; then
+        bad "脚本误合入禁区项: $_bad"
+    else
+        ok "脚本无禁区项: $_bad"
+    fi
+done
+grep -q '^sd_shell_unbind()' "$MOD/lib/qc.sh" && ok "保留 sd_shell_unbind" || bad "缺失 sd_shell_unbind"
+grep -q 'hot_cutoff' "$MOD/lib/qc.sh" && ok "保留 hot_cutoff" || bad "缺失 hot_cutoff"
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

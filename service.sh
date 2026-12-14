@@ -39,7 +39,7 @@ rm -f "$SD_RUN/hb" "$SD_RUN/sensor" "$SD_RUN/shell.state" "$SD_RUN/shell.fmt" "$
 sd_apply_state() {
     local mode c nc
     sd_state_load
-    mode=$(sd_state_get temp_mode off)
+    mode=${_st_temp_mode:-off}
 
     [ "$mode" = "dyn" ] && { mode=static; sd_state_set temp_mode static; }
     case "$mode" in
@@ -49,14 +49,14 @@ sd_apply_state() {
 
     esac
 
-    c=$(sd_state_get core_temp off)
+    c=${_st_core_temp:-off}
     case "$c" in
         ''|off) ;;
         *) if sd_valid_temp "$c"; then sd_spoof_apply core "$c"
            else sd_warn state "core_temp 非法($c)，重置 off"; sd_state_set core_temp off; fi ;;
     esac
 
-    nc=$(sd_state_get noncore_temp off)
+    nc=${_st_noncore_temp:-off}
     case "$nc" in
         ''|off) ;;
         *) if sd_valid_temp "$nc"; then sd_spoof_apply noncore "$nc"
@@ -69,7 +69,7 @@ sd_apply_state() {
     sd_scr_tick
     sd_sync_desc
 
-    sd_info boot "状态恢复: temp=$mode core=$c noncore=$nc hz=$(sd_state_get hz off)"
+    sd_info boot "状态恢复: temp=$mode core=$c noncore=$nc hz=${_st_hz:-off}"
 }
 
 sd_daemon() {
@@ -166,8 +166,9 @@ sd_daemon() {
 
     sd_wait_boot || sd_warn daemon "等待 boot_completed 超时，继续启动"
 
-    tick=$(sd_state_int tick 15 5 300)
-    sd_info daemon "循环参数: tick=${tick}s temp=$(sd_state_get temp_mode off) shell=$(sd_state_int shell_temp 30 20 33)℃ channel=$(sd_channel)"
+    _sd_clamp "${_st_tick:-15}" 5 300 15; tick=$_sd_rv
+    _sd_clamp "${_st_shell_temp:-30}" 20 33 30
+    sd_info daemon "循环参数: tick=${tick}s temp=${_st_temp_mode:-off} shell=${_sd_rv}℃ channel=$(sd_channel)"
     # 这行是「本进程加载了哪份代码」的自我记录；sd_dump_env 里那行是「磁盘上是
     # 哪份」。两份都留：只有前者的日志（守护重启过、boot 段没重跑）也能对时间线；
     # 只有后者的日志（boot 段跳过了守护）才抓得到「新瓶装旧酒」。
@@ -196,7 +197,7 @@ sd_daemon() {
         sd_state_load
         if [ "$_sd_reload" = 1 ]; then
             _sd_reload=0
-            tick=$(sd_state_int tick 15 5 300)
+            _sd_clamp "${_st_tick:-15}" 5 300 15; tick=$_sd_rv
         fi
 
         if [ ! -f "$MODDIR/service.sh" ]; then
@@ -261,7 +262,7 @@ sd_daemon() {
             sd_spoof_pending
             sd_batt_sp_guard
 
-            mode=$_st_temp_mode
+            mode=${_st_temp_mode:-off}
             if [ "$mode" != "$last_mode" ]; then
                 sd_info daemon "温度模式: ${last_mode:-<无>} → $mode"
                 last_mode=$mode
@@ -395,7 +396,7 @@ printf '%s\n' "$MODDIR" 2>/dev/null >"$SD_DATA/moddir"
 
 if [ "$_pfs_state" = safe ]; then
     sd_info boot "安全模式：覆盖层维持上次状态，不重建、不补挂"
-elif [ "$(sd_state_get overrides_off 0)" != 1 ]; then
+elif [ "${_st_overrides_off:-0}" != 1 ]; then
     _pfs_rebuild=0
     [ "$_pfs_state" = stuck ] || [ "$_pfs_state" = missing ] && _pfs_rebuild=1
     _ovn=$(sd_ovr_file_count)
