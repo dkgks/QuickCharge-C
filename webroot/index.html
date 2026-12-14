@@ -573,7 +573,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      margin-bottom: 13px;
+      margin-bottom: 10px;
     }
 
     .watt-block {
@@ -613,6 +613,7 @@
       align-items: center;
       gap: 5px;
       padding: 5px 11px 5px 9px;
+      margin: 0 0 12px;
       border-radius: var(--radius-pill);
       background: var(--proto-bg);
       color: var(--proto-fg);
@@ -632,9 +633,9 @@
     }
 
     .protocol-text {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+      white-space: normal;
+      line-height: 1.35;
+      overflow-wrap: anywhere;
     }
 
     .protocol-prefix {
@@ -1785,12 +1786,6 @@
               <span class="watt-num" id="pw">—</span>
               <span class="watt-unit">W</span>
             </div>
-            <div class="protocol-pill" id="protoBadge">
-              <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                <path d="M9.4 1.5L3.6 8.9h4.1l-1.1 5.6 5.8-7.4H8.3l1.1-5.6z"/>
-              </svg>
-              <span class="protocol-text"><span class="protocol-prefix">当前协议：</span><span class="protocol-name" id="protoName">检测中…</span></span>
-            </div>
           </div>
 
           <div class="energy-ring-wrap" id="ringWrap" aria-label="当前电量">
@@ -1809,6 +1804,13 @@
               <div class="energy-stage" id="ringStage">等待采样</div>
             </div>
           </div>
+        </div>
+
+        <div class="protocol-pill" id="protoBadge">
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M9.4 1.5L3.6 8.9h4.1l-1.1 5.6 5.8-7.4H8.3l1.1-5.6z"/>
+          </svg>
+          <span class="protocol-text"><span class="protocol-prefix">当前协议：</span><span class="protocol-name" id="protoName">检测中…</span></span>
         </div>
 
         <div class="metrics-grid">
@@ -2392,6 +2394,7 @@
   var tempArr = [];
   var pwrTimer = null;
   var pwrBusy = false;
+  var lastPwrChg = null;
   var pwrMs = 3000;
   var sampleEpoch = 0;
   var lastSample = "";
@@ -3103,16 +3106,9 @@
   }
 
   /* ================= STATE RENDERING ================= */
-  function render(d) {
-    var verStr = "v" + (d.version || "4.0.0");
-    $("aboutVer").textContent = verStr;
-    $("aboutMount").textContent = mountText(d);
-    $("safety").style.display = d.safety ? "block" : "none";
-
-    // Live summary (asserted by CI unit contract: textContent = summary)
-    $("sum").textContent = summary(d);
-
-    // Fluid Cloud 1 (Monitor)
+  function updateFluidCloud1() {
+    var d = S;
+    if (!d) return;
     var fcDot1 = $("fcDot1");
     if (d.safety) {
       fcDot1.className = "fluid-dot warn";
@@ -3125,25 +3121,52 @@
       $("fcMid1").textContent = mountText(d);
       $("fcTail1").textContent = "请刷新生效";
     } else {
-      var coolDown = metricNumber(d.cool_down);
-      if (coolDown === null && P) coolDown = metricNumber(P.cool);
       var mountedOk = (d.overrides_off !== 1) && (
         d.mount_mode === "nomount" || d.mount_mode === "meta" || d.mount_mode === "bind"
       );
-      fcDot1.className = (coolDown !== null && coolDown > 0) ? "fluid-dot warn" : "fluid-dot";
+      var liveChg = P ? (P.status === "Charging" || P.status === "Full") : Boolean(d.charging);
+      var liveCool = P ? metricNumber(P.cool) : null;
+      if (liveCool === null || liveCool < 0) liveCool = metricNumber(d.cool_down);
+      var liveCap = P ? metricNumber(P.cap) : null;
+      var liveMa = P ? metricNumber(P.ma) : null;
+      var absMa = liveMa === null ? null : Math.abs(liveMa);
+      var highSoc = (liveCap !== null && liveCap >= 80);
+      var fastCurr = (absMa !== null && absMa >= 2500);
+
       $("fcMain1").textContent = "运行中";
       $("fcMid1").textContent = d.overrides_off === 1 ? "配置改写已关"
         : (mountedOk ? "配置全部生效" : "温控守护中");
-      if (coolDown !== null && coolDown > 0) {
-        $("fcTail1").textContent = "亮屏限速中";
-      } else if (d.screen_mode === "kernel" || d.screen_mode === "fcc") {
+
+      if (liveChg && liveCool !== null && liveCool === 1 && !highSoc) {
+        fcDot1.className = "fluid-dot warn";
+        $("fcTail1").textContent = "系统 10W 限制";
+      } else if (liveChg && liveCool !== null && liveCool >= 2 && !highSoc && !fastCurr) {
+        fcDot1.className = "fluid-dot warn";
+        $("fcTail1").textContent = "系统降流 · 档位 " + Math.round(liveCool);
+      } else if (liveChg && (d.screen_mode === "kernel" || d.screen_mode === "fcc")) {
+        fcDot1.className = "fluid-dot";
         $("fcTail1").textContent = "亮屏未限速";
-      } else if (d.charging) {
+      } else if (liveChg) {
+        fcDot1.className = "fluid-dot";
         $("fcTail1").textContent = "快充守护中";
       } else {
+        fcDot1.className = "fluid-dot";
         $("fcTail1").textContent = "待机守候";
       }
     }
+  }
+
+  function render(d) {
+    var verStr = "v" + (d.version || "4.0.0");
+    $("aboutVer").textContent = verStr;
+    $("aboutMount").textContent = mountText(d);
+    $("safety").style.display = d.safety ? "block" : "none";
+
+    // Live summary (asserted by CI unit contract: textContent = summary)
+    $("sum").textContent = summary(d);
+
+    // Fluid Cloud 1 (Monitor)
+    updateFluidCloud1();
 
     // Fluid Cloud 3 (Settings)
     $("fcDot3").className = d.daemon ? "fluid-dot" : "fluid-dot off";
@@ -3708,19 +3731,14 @@
 
       updateProtocolBadge();
 
-      // Update Fluid Cloud live cool_down indicator on power tick (read-only)
-      if (S && S.daemon && !S.safety) {
-        var liveCool = metricNumber(d.cool);
-        if (liveCool !== null && liveCool >= 0) {
-          if (liveCool > 0) {
-            $("fcDot1").className = "fluid-dot warn";
-            $("fcTail1").textContent = "亮屏限速中";
-          } else if (S.screen_mode === "kernel" || S.screen_mode === "fcc") {
-            $("fcDot1").className = "fluid-dot";
-            $("fcTail1").textContent = "亮屏未限速";
-          }
-        }
+      var prevPwrChg = lastPwrChg;
+      lastPwrChg = Boolean(isChg);
+      if (S && !_loading && ((prevPwrChg !== null && prevPwrChg !== lastPwrChg) || (prevPwrChg === null && Boolean(S.charging) !== lastPwrChg))) {
+        load();
       }
+
+      // Update Fluid Cloud live cool_down indicator on power tick (read-only)
+      updateFluidCloud1();
 
       if (w === null) {
         pwr = [];
@@ -3745,6 +3763,7 @@
   function stopPower() {
     sampleEpoch++;
     pwrBusy = false;
+    lastPwrChg = null;
     addCls($("telemetry"), "stale");
     $("psrc").textContent = "等待刷新";
     if (pwrTimer) { clearInterval(pwrTimer); pwrTimer = null; }
