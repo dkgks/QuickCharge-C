@@ -1182,6 +1182,98 @@ done
 grep -q '^sd_shell_unbind()' "$MOD/lib/qc.sh" && ok "保留 sd_shell_unbind" || bad "缺失 sd_shell_unbind"
 grep -q 'hot_cutoff' "$MOD/lib/qc.sh" && ok "保留 hot_cutoff" || bad "缺失 hot_cutoff"
 
+echo "[23] v3.1.34 回归：action.sh json 新只读字段 / sd_power_json 扩展字段 / ColorOS 17 WebUI 契约"
+_json_chk() {
+    if command -v python3 >/dev/null 2>&1; then
+        printf '%s' "$1" | python3 -c "import json,sys; d=json.loads(sys.stdin.read()); assert ($2), d" 2>/dev/null
+    elif command -v node >/dev/null 2>&1; then
+        printf '%s' "$1" | node -e "const fs=require('fs'); const d=JSON.parse(fs.readFileSync(0,'utf8')); if(!($3)) process.exit(1)" 2>/dev/null
+    else
+        printf '%s' "$1" | grep -qE "$4"
+    fi
+}
+
+setup
+mkdir -p "$BASE/mod" "$BASE/data/run" "$ROOT/oplus/usb"
+ln -sfn "$MOD/lib" "$BASE/mod/lib"
+printf 'id=quickcharge\nname=Quick Charge\nversion=3.1.34\nversionCode=3013401\nauthor=Xiaohao（dkgks修改版）\ndescription=test\n' >"$BASE/mod/module.prop"
+cat >"$BASE/data/state.conf" <<'EOF'
+temp_mode=charge
+shell_temp=30
+ovp_guard=1
+ovp_mv=4550
+overrides_off=1
+log_level=2
+EOF
+: >"$BASE/data/run/ovp.hold"
+printf 'ok=1 why=ok fmt=idx up=10 max=30\n' >"$BASE/data/run/shell.state"
+printf '5\n' >"$ROOT/oplus/battery/cool_down"
+printf '1\n' >"$ROOT/oplus/usb/online"
+printf '9000000\n' >"$ROOT/oplus/usb/voltage_now"
+printf '15\n' >"$ROOT/oplus/battery/charge_technology"
+printf '4000000\n' >"$ROOT/ps/battery/voltage_now"
+printf -- '-3000000\n' >"$ROOT/ps/battery/current_now"
+
+j34=$(SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
+    SD_OPLUS_USB=$ROOT/oplus/usb SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$BASE/mod \
+    sh "$MOD/action.sh" json 2>/dev/null)
+if _json_chk "$j34" \
+    'd["ovp"]==1 and d["ovp_mv"]==4550 and d["ovp_hold"]==1 and d["cool_down"]==5 and d["proto"]=="ufcs" and d["proto_why"]=="tech=15" and d["overrides_off"]==1 and d["shell_ok"]==1 and d["shell_max"]==30' \
+    'd.ovp===1 && d.ovp_mv===4550 && d.ovp_hold===1 && d.cool_down===5 && d.proto==="ufcs" && d.proto_why==="tech=15" && d.overrides_off===1 && d.shell_ok===1 && d.shell_max===30' \
+    '"ovp":1,"ovp_mv":4550,"ovp_hold":1,"cool_down":5,"overrides_off":1,"shell_max":30,"shell_ok":1'; then
+    ok "action.sh json 输出合法 JSON 且含 ovp/ovp_mv/ovp_hold/cool_down/proto_why/overrides_off/shell_max/shell_ok"
+else
+    bad "action.sh json 新字段校验失败: $j34"
+fi
+
+p34=$(SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
+    SD_OPLUS_USB=$ROOT/oplus/usb SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$BASE/mod \
+    sh "$MOD/action.sh" power 2>/dev/null)
+if _json_chk "$p34" \
+    'd["vusb"]==9000 and d["proto"]=="ufcs" and d["proto_why"]=="tech=15" and d["cool"]==5 and d["w"]==12.0' \
+    'd.vusb===9000 && d.proto==="ufcs" && d.proto_why==="tech=15" && d.cool===5 && d.w===12' \
+    '"vusb":9000,"proto":"ufcs","proto_why":"tech=15","cool":5'; then
+    ok "action.sh power 输出合法 JSON 且含 vusb/proto/proto_why/cool"
+else
+    bad "action.sh power 新字段校验失败: $p34"
+fi
+chk "action.sh json/power 后 cool_down 严格只读保持 5" "$(cool)" "5"
+
+# 缺失节点/默认回退 + proto_why 引号/反斜杠转义清理
+setup
+mkdir -p "$BASE/mod" "$ROOT/oplus/usb"
+ln -sfn "$MOD/lib" "$BASE/mod/lib"
+printf 'id=quickcharge\nname=Quick Charge\nversion=3.1.34\nversionCode=3013401\nauthor=Xiaohao（dkgks修改版）\ndescription=test\n' >"$BASE/mod/module.prop"
+rm -f "$ROOT/oplus/battery/cool_down"
+printf '1\n' >"$ROOT/oplus/usb/online"
+printf 'VOOC"bad\\val\n' >"$ROOT/oplus/usb/real_type"
+j34_def=$(SD_NO_DAEMON=1 SD_DATA=$BASE/data SD_PS=$ROOT/ps SD_OPLUS_CHG=$ROOT/oplus/battery \
+    SD_OPLUS_USB=$ROOT/oplus/usb SD_BL=$ROOT/bl SD_FB=$ROOT/none SD_MODDIR=$BASE/mod \
+    sh "$MOD/action.sh" json 2>/dev/null)
+if _json_chk "$j34_def" \
+    'd["ovp"]==1 and d["ovp_mv"]==4575 and d["ovp_hold"]==0 and d["cool_down"]==-1 and d["overrides_off"]==0 and d["shell_ok"]==-1 and d["shell_max"] is None and ("\"" not in d["proto_why"]) and ("\\" not in d["proto_why"])' \
+    'd.ovp===1 && d.ovp_mv===4575 && d.ovp_hold===0 && d.cool_down===-1 && d.overrides_off===0 && d.shell_ok===-1 && d.shell_max===null && !d.proto_why.includes("\"") && !d.proto_why.includes("\\")' \
+    '"ovp":1,"ovp_mv":4575,"ovp_hold":0,"cool_down":-1,"overrides_off":0,"shell_max":null,"shell_ok":-1'; then
+    ok "action.sh json 缺省回退与 proto_why 引号/反斜杠清理通过"
+else
+    bad "action.sh json 缺省/转义校验失败: $j34_def"
+fi
+
+for _req in 'Xiaohao（dkgks修改版）' 'qc.theme' '当前协议'; do
+    if grep -qF "$_req" "$MOD/webroot/index.html" 2>/dev/null; then
+        ok "webroot/index.html 含 $_req"
+    else
+        bad "webroot/index.html 缺 $_req"
+    fi
+done
+for _forbid in '降流解锁' 'coolOn' 'boostOn' 'qun.qq.com' 'coolapk.com'; do
+    if grep -qF "$_forbid" "$MOD/webroot/index.html" 2>/dev/null; then
+        bad "webroot/index.html 含禁区项: $_forbid"
+    else
+        ok "webroot/index.html 无禁区项: $_forbid"
+    fi
+done
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

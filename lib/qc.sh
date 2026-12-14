@@ -6448,10 +6448,32 @@ sd_power_json() {
         printf '%s %s\n' "$_sd_plat" "$up" >"$SD_RUN/power.plat" 2>/dev/null
     fi
 
-    # 不再输出 protocol：面板 2.9.67 起就不显示，"未接充电器"由 status 判断。
-    printf '{"ma":%s,"mv":%s,"w":%s,"wr":%s,"status":"%s","cap":%s,"temp":%s,"cells":%s,"cells_src":"%s","src":"%s","plat":"%s"}\n' \
+    local vusb="" _p_cool=-1 _p_why="" _vp=""
+    for _vp in "$SD_OPLUS_USB/voltage_now" "$SD_PS/usb/voltage_now"; do
+        [ -e "$_vp" ] || continue
+        sd_read1 "$_vp" || continue
+        sd_uv_norm "$_sd_rv" || continue
+        case "$_sd_rv" in ''|*[!0-9]*) continue ;; esac
+        if [ "$_sd_rv" -ge 1000000 ]; then
+            vusb=$((_sd_rv / 1000))
+            break
+        fi
+    done
+
+    if sd_cool_node && sd_read1 "$SD_COOL_NODE"; then
+        case "$_sd_rv" in ''|*[!0-9]*) _p_cool=-1 ;; *) _p_cool=$_sd_rv ;; esac
+    fi
+
+    sd_proto_forget
+    sd_proto_resolve
+    _p_why=${_sd_proto_why:-}
+    case "$_p_why" in *\"*|*\\*|*"$SD_CR"*|*"
+"*) _p_why=$(printf '%s' "$_p_why" | tr -d '"\\\r\n') ;; esac
+
+    printf '{"ma":%s,"mv":%s,"w":%s,"wr":%s,"status":"%s","cap":%s,"temp":%s,"cells":%s,"cells_src":"%s","src":"%s","plat":"%s","vusb":%s,"proto":"%s","proto_why":"%s","cool":%s}\n' \
         "${ma:-null}" "${mv:-null}" "${w:-null}" "${w_raw:-null}" "${st:-Unknown}" "${cap:-null}" "${t:-null}" \
-        "$cells" "${_sd_cell_src:-default}" "$src" "$_sd_plat"
+        "$cells" "${_sd_cell_src:-default}" "$src" "$_sd_plat" \
+        "${vusb:-null}" "${_sd_proto:-unknown}" "$_p_why" "$_p_cool"
 }
 
 SD_DESC_LAST="$SD_RUN/desc.last"

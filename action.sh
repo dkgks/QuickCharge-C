@@ -193,6 +193,7 @@ sd_do_json() {
     local mode c nc sz sname real bc mt dm hz hzn zc _e src rage dage shv shset _cacheout mmn
     local chg=false ms mw rj tgt _ver="" _line=""
     local _j_shell_temp _j_log_level _j_batt_stop _j_batt_stop_chg _j_ufcs_auto _j_ufcs_t _j_ufcs_mv _j_tick
+    local _j_ovp _j_ovp_mv _ovp_hold=0 _cool_down=-1 _pwhy="" _ovr_off=0 _sh_ok=-1 _sh_max=null _sh_line="" _sh_tok=""
     mode=${_st_temp_mode:-off}
     [ "$mode" = "dyn" ] && mode=static
     c=${_st_core_temp:-off}
@@ -205,6 +206,27 @@ sd_do_json() {
     _sd_clamp "${_st_ufcs_t:-42}" 36 55 42; _j_ufcs_t=$_sd_rv
     _sd_clamp "${_st_ufcs_mv:-4400}" 4000 4600 4400; _j_ufcs_mv=$_sd_rv
     _sd_clamp "${_st_tick:-15}" 5 300 15; _j_tick=$_sd_rv
+    _sd_clamp "${_st_ovp_guard:-1}" 0 1 1; _j_ovp=$_sd_rv
+    _sd_clamp "${_st_ovp_mv:-4575}" 4300 4650 4575; _j_ovp_mv=$_sd_rv
+    [ -f "$SD_RUN/ovp.hold" ] && _ovp_hold=1
+    if sd_cool_node && sd_read1 "$SD_COOL_NODE"; then
+        case "$_sd_rv" in ''|*[!0-9]*) _cool_down=-1 ;; *) _cool_down=$_sd_rv ;; esac
+    fi
+    [ "${_st_overrides_off:-0}" = 1 ] && _ovr_off=1
+    if [ -f "$SD_RUN/shell.state" ]; then
+        IFS= read -r _sh_line <"$SD_RUN/shell.state" 2>/dev/null || _sh_line=""
+        _sh_line=${_sh_line%"$SD_CR"}
+        for _sh_tok in $_sh_line; do
+            case "$_sh_tok" in
+                ok=0|ok=1) _sh_ok=${_sh_tok#ok=} ;;
+                max=*)
+                    case "${_sh_tok#max=}" in
+                        ''|*[!0-9]*) ;;
+                        *) _sh_max=${_sh_tok#max=} ;;
+                    esac ;;
+            esac
+        done
+    fi
     _sd_lv=0
     sd_read_real
     sname=${_sd_rr_zone:-none}
@@ -276,6 +298,9 @@ sd_do_json() {
         "$([ "${_st_chg_unlock:-0}" = 1 ] && echo true || echo false)"
     sd_proto_forget
     sd_proto_resolve
+    _pwhy=${_sd_proto_why:-}
+    case "$_pwhy" in *\"*|*\\*|*"$SD_CR"*|*"
+"*) _pwhy=$(printf '%s' "$_pwhy" | tr -d '"\\\r\n') ;; esac
     local _ufp="" _ufma=0 _ufmv=0 _ufhold=0 _ufsoft=0 _ufcool=0
     [ -s "$SD_UF_STATE" ] && read -r _ufp _ufma _ufmv <"$SD_UF_STATE" 2>/dev/null
     case "$_ufma" in ''|*[!0-9]*) _ufma=0 ;; esac
@@ -283,10 +308,12 @@ sd_do_json() {
     [ -f "$SD_UF_HOLD" ] && _ufhold=1
     sd_uf_soft_ok || _ufsoft=1
     sd_uf_cool_ok || _ufcool=1
-    printf '"proto":"%s","uf":"%s","uf_auto":%s,"uf_ma":%s,"uf_mv":%s,"uf_t":%s,"uf_tgt":%s,"uf_hold":%s,"uf_soft":%s,"uf_cool":%s,' \
-        "${_sd_proto:-unknown}" "$(sd_uf_state)" "$_j_ufcs_auto" \
+    printf '"proto":"%s","proto_why":"%s","uf":"%s","uf_auto":%s,"uf_ma":%s,"uf_mv":%s,"uf_t":%s,"uf_tgt":%s,"uf_hold":%s,"uf_soft":%s,"uf_cool":%s,' \
+        "${_sd_proto:-unknown}" "$_pwhy" "$(sd_uf_state)" "$_j_ufcs_auto" \
         "$_ufma" "$_ufmv" "$_j_ufcs_t" \
         "$_j_ufcs_mv" "$_ufhold" "$_ufsoft" "$_ufcool"
+    printf '"ovp":%s,"ovp_mv":%s,"ovp_hold":%s,"cool_down":%s,"overrides_off":%s,"shell_max":%s,"shell_ok":%s,' \
+        "$_j_ovp" "$_j_ovp_mv" "$_ovp_hold" "$_cool_down" "$_ovr_off" "$_sh_max" "$_sh_ok"
     printf '"log_level":%s,"tick":%s,"mounted":%s,"daemon":%s,"daemon_age":%s,"boot_count":%s,"safety":%s,' \
         "$_j_log_level" "$_j_tick" \
         "$mt" "$dm" "$dage" "$bc" "$([ "$bc" -gt 3 ] && echo true || echo false)"

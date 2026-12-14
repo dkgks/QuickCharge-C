@@ -14,11 +14,11 @@
 - **物理高温断开（Fork 新增）**：支持 `hot_cutoff`（`off` 或 `42–55℃`），超温恢复真实温控并在降温 `3℃` 后自动重接。
 - **全套温控与快充解锁**：支持核温（`core` / `noncore` `20–100℃`）、电池温度（`batt` `20–45℃`，支持 `batt stop` / `batt stop_chg`）及快充电流限制解除（`unlock`，充电状态门控 + 回读校验 + 20s 功率观测）。
 - **高刷锁定与守护**：支持 `90–185Hz`（`soft` / `hard`）锁定与 `hzguard` 掉刷监控。
-- **WebUI 双曲线监控与守护保活**：WebUI 实时功耗支持功率（W）+ 电池温度（℃）双曲线（温度失读留白不假补 `0`）、电量百分比与采样时间戳、失读 `.stale` 态、`sampleEpoch` 防旧回调覆盖、后台暂停采样及 `1s / 3s / 5s` 采样间隔切换；`_inflight` 升级为回调队列并在写失败 300ms 后自动回纠状态；`qcmon` 真机启动自动设置 `oom_score_adj=-1000` 并脱离 WebUI cgroup 子组防误杀。
+- **全新 ColorOS 17 光场液态玻璃 WebUI 与守护保活**：单文件零外部依赖升级为「监控 / 保护 / 设置」三标签悬浮液态玻璃界面，支持「跟随系统 / 浅色光场 / 深色光场」无闪烁主题切换、顶部流体云状态胶囊、实时快充协议标识、发光双曲线 SVG 实时功率/电池温度监控（温度失读留白断线、`1s / 3s / 5s` 刷新间隔、`sampleEpoch` 防旧回调覆盖、切后台暂停）、四重安全保护与运行日志/环境自检内置查看器；保留单飞 `load()`、`_inflight` 回调队列与写失败 300ms 回纠；`qcmon` 真机启动自动设置 `oom_score_adj=-1000` 并脱离 WebUI cgroup 子组防误杀。
 
 ## 快速上手
 
-1. 前往 [Releases](https://github.com/dkgks/QuickCharge-C/releases/latest) 下载 `QuickCharge-v3.1.33-c.zip`。
+1. 前往 [Releases](https://github.com/dkgks/QuickCharge-C/releases/latest) 下载 `QuickCharge-v4.0.0-c.zip`。
 2. 在 Magisk / KernelSU / APatch 中刷入模块并重启（模块内已内置经 CI 静态/交叉编译验证的 ARM64 `bin/qcmon`）。
 3. 通过 **WebUI** 或 `action.sh` / `qcmon` 命令行管理。
 
