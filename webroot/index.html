@@ -2863,8 +2863,12 @@
     var isChg = (st === "Charging" || st === "Full") || (d && d.charging === true && st !== "Discharging" && st !== "Not charging");
     var cells = (p && metricNumber(p.cells)) || 1;
     var pr = String((p && p.proto) || (d && d.proto) || "").toLowerCase();
-    var why = String((d && d.proto_why) || (p && p.proto_why) || "");
+    var why = String((p && p.proto && p.proto_why) ? p.proto_why : ((d && d.proto_why) || (p && p.proto_why) || ""));
     var whyLo = why.toLowerCase();
+    var vusbRaw = p ? metricNumber(p.vusb) : null;
+    var vusbMv = vusbRaw === null ? null : (vusbRaw >= 100000 ? vusbRaw / 1000 : vusbRaw);
+    var pw = p ? metricNumber(p.w) : null;
+    var cap = p ? metricNumber(p.cap) : null;
 
     if (st === "Full") {
       return "已充满" + (cells === 2 ? " · 双电芯" : "");
@@ -2872,7 +2876,15 @@
     if (!isChg && (pr === "none" || !pr || st === "Discharging" || st === "Not charging")) {
       return "未充电";
     }
-    var name = "普通充电";
+    if (pr === "none") {
+      return "未充电";
+    }
+    var low5v = (vusbMv !== null && vusbMv < 6000 && (pw === null || pw < 12));
+    var trickleLabel = (cap !== null && cap >= 95) ? "涓流充电" : "普通充电";
+    if (/^tech=\d+$/.test(whyLo) && low5v) {
+      return trickleLabel + (cells === 2 ? " · 双电芯" : "");
+    }
+    var name = (low5v && cap !== null && cap >= 95) ? "涓流充电" : "普通充电";
     if (pr === "vooc") {
       if (whyLo.indexOf("14") >= 0 || whyLo.indexOf("svooc") >= 0 || whyLo.indexOf("super") >= 0) {
         name = "SuperVOOC 超级快充";
@@ -2889,8 +2901,6 @@
       name = "PPS 通用快充";
     } else if (pr === "pd") {
       name = "PD 快充";
-    } else if (pr === "none") {
-      return "未充电";
     }
     return name + (cells === 2 ? " · 双电芯" : "");
   }
@@ -3481,17 +3491,17 @@
 
     var parts = [
       '<defs>',
-      '<linearGradient id="qcPwrStroke" x1="0%" y1="0%" x2="100%" y2="0%">',
+      '<linearGradient id="qcPwrStroke" gradientUnits="userSpaceOnUse" x1="4" y1="0" x2="262" y2="0">',
       '<stop offset="0%" stop-color="' + pwrStart + '"/>',
       '<stop offset="100%" stop-color="' + pwrEnd + '"/>',
       '</linearGradient>',
-      '<linearGradient id="qcPwrArea" x1="0%" y1="0%" x2="0%" y2="100%">',
+      '<linearGradient id="qcPwrArea" gradientUnits="userSpaceOnUse" x1="0" y1="12" x2="0" y2="88">',
       '<stop offset="0%" stop-color="' + areaTop + '"/>',
       '<stop offset="70%" stop-color="' + areaMid + '"/>',
       '<stop offset="100%" stop-color="rgba(0,178,176,0)"/>',
       '</linearGradient>',
-      '<filter id="qcGlowE" x="-15%" y="-25%" width="130%" height="150%"><feGaussianBlur stdDeviation="2.2" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>',
-      '<filter id="qcGlowA" x="-15%" y="-25%" width="130%" height="150%"><feGaussianBlur stdDeviation="1.6" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>',
+      '<filter id="qcGlowE" filterUnits="userSpaceOnUse" x="0" y="0" width="322" height="114"><feGaussianBlur stdDeviation="2.2" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>',
+      '<filter id="qcGlowA" filterUnits="userSpaceOnUse" x="0" y="0" width="322" height="114"><feGaussianBlur stdDeviation="1.6" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>',
       '</defs>',
       '<line x1="2" y1="' + yTop + '" x2="264" y2="' + yTop + '" stroke="' + gridA + '" stroke-width="1" stroke-dasharray="3 3"/>',
       '<line x1="2" y1="' + yMid + '" x2="264" y2="' + yMid + '" stroke="' + gridB + '" stroke-width="1" stroke-dasharray="3 3"/>',
