@@ -1,17 +1,18 @@
-# Quick Charge v4.0.3-c (Native C)
+# Quick Charge v4.0.4-c (Native C)
 
-修复新版 WebUI 深色模式下水平直线（温度/功率恒定时）不可见的问题，并优化 5V 涓流及普通充电阶段的快充协议显示准确性（`versionCode: 4000300`）。
+同步合入上游 `v3.2.88`–`v3.2.89` 后端修复到原生守护与辅助脚本：增强高刷刷新率浮点校验与 60 秒退避冷却、修正 `dumpsys` 活跃刷新率读取与开机早期快照计时，并保留 ColorOS 17 光场液态玻璃 WebUI 与全部安全底线（`versionCode: 4000400`）。
 
 ## 主要变更
 
-- **修复深色模式电池温度曲线消失问题**：
-  - 将实时曲线的 SVG 发光滤镜（`qcGlowE` / `qcGlowA`）与渐变（`qcPwrStroke` / `qcPwrArea`）从默认的 `objectBoundingBox` 改为显式 `userSpaceOnUse` 坐标系，彻底消除电池温度或充电功率保持恒定（水平零高度包围盒）时整条折线在深色模式下消失、只剩右侧圆点的问题。
-- **修复快充协议偶发显示错误**：
-  - 优先采用实时采样 `power` 返回的 `proto_why` 依据，避免沿用旧轮询缓存导致显示偏差；
-  - 当系统仅依据静态 `charge_technology` 兜底（如 `tech=14/15/16`）且实测处于 5V 低压小功率阶段（输入 `<6V`、功率 `<12W`）时，高电量（`≥95%`）显示「涓流充电」、其余显示「普通充电」，不再误报为 `SuperVOOC 超级快充`。
+- **原生 `qcmon` 与辅助脚本高刷守护增强**：
+  - `qcmon.c` 中的 `hz_read_pair()` 改为浮点四舍五入避免 `119.99Hz` 被截断成 `119Hz`；`hz_lowpower()` 读取失败默认保守交回系统策略；`hz_guard()` 同步校验 `peak` 与 `min` 且连续失败 3 次后按单调时钟进入 60 秒冷却后重试；
+  - Shell 侧 `sd_hz_readpair()` / `_sd_hz_matches()` / `sd_hz_now()` / `sd_hz_guard()` 同步对齐修复，`dumpsys display` 先排除 `supportedModes` 干扰精准读取当前活跃刷新率。
+- **日志与快照细节优化**：
+  - 修复 `sd_chg_snapshot()` 开机早期 `_sd_chg_scan=0` 误节流，补充 `-0.0W` 规整、`sd_dump_env()` 关闭日志早退，并降噪重载日志。
+- **测试覆盖**：`tests/cool-unit.sh` 新增 `[25]` 组高刷与快照回归测试，经 ARM64 交叉编译与完整 CI 验证。
 
 ## 发布产物
 
-- `QuickCharge-v4.0.3-c.zip`：内置 ARM64 `bin/qcmon` 的完整可刷入模块包
+- `QuickCharge-v4.0.4-c.zip`：内置 ARM64 `bin/qcmon` 的完整可刷入模块包
 - `update.json`：模块在线更新元数据
 - `RELEASE.md`：本版本更新说明

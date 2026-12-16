@@ -162,7 +162,7 @@ sd_daemon() {
 
     trap 'sd_info daemon "收到 TERM，退出"; sd_uf_release "守护退出"; sd_spoof_clear; sd_shell_emul 0; sd_scr_release; sd_unlock_restore; rm -rf "$SD_RUN/daemon.lock"; rm -f "$SD_RUN/daemon.pid" "$SD_RUN/daemon.ver" "$SD_RUN/launch.pid"; exit 0' TERM INT
 
-    trap 'sd_info daemon "收到重载信号，立即刷新参数"; [ -n "${_sd_sp:-}" ] && kill "$_sd_sp" 2>/dev/null; _sd_reload=1' USR1
+    trap '[ -n "${_sd_sp:-}" ] && kill "$_sd_sp" 2>/dev/null; _sd_reload=1' USR1
 
     sd_wait_boot || sd_warn daemon "等待 boot_completed 超时，继续启动"
 
@@ -175,8 +175,27 @@ sd_daemon() {
     sd_info daemon "代码指纹 $(sd_code_ver)"
 
     # 睡眠切片：UFCS/PPS 需要 2 秒控制周期，主循环其余采集仍按 tick 走。
+    local _hz_last_status="" _hz_elapsed=0
+    _qc_hz_check() {
+        sd_hz_guard "$1"; _hzr=$?
+        case "$_hzr" in
+            1)  _hz_n=$((_hz_n + 1))
+                if [ $((_hz_n % 5)) -eq 1 ]; then
+                    sd_info daemon "刷新率目标 ${_st_hz}Hz，最高/最低 ${_hz_before:-?} → ${_hz_peak:-?}/${_hz_min:-?}，已核验（累计 ${_hz_n} 次）"
+                    sd_sync_desc
+                fi ;;
+            2)  [ "$_hz_last_status" = "$_hz_reason" ] || \
+                    sd_warn daemon "刷新率未确认：$_hz_reason，目标 ${_st_hz}Hz，最高/最低 ${_hz_peak:-?}/${_hz_min:-?}" ;;
+            3)  [ "$_hz_last_status" = low_power ] || \
+                    sd_info daemon "省电模式开启，刷新率交回系统管理" ;;
+            *)  _hz_n=0 ;;
+        esac
+        _hz_last_status=${_hz_reason:-}
+        return 0
+    }
     _sd_pause() {
         local left=$1 step
+        _hz_elapsed=0
         while [ "$left" -gt 0 ]; do
             step=$left
             [ "$step" -gt 2 ] && step=2
@@ -189,6 +208,11 @@ sd_daemon() {
                 [ "${_sd_hot_cut:-0}" = 1 ] || sd_uf_tick
                 sd_pwr_drop_watch
                 sd_ovp_tick
+                _hz_elapsed=$((_hz_elapsed + step))
+                if [ "$_hz_elapsed" -ge 4 ] && [ "$left" -ge 2 ] && [ "$_sd_screen_on" = 1 ] && sd_hz_hard; then
+                    _hz_elapsed=0
+                    [ "${_sd_reload:-0}" = 1 ] || _qc_hz_check fast
+                fi
             fi
         done
     }
@@ -197,6 +221,7 @@ sd_daemon() {
         sd_state_load
         if [ "$_sd_reload" = 1 ]; then
             _sd_reload=0
+            sd_dbg daemon "收到重载信号，立即刷新参数"
             _sd_clamp "${_st_tick:-15}" 5 300 15; tick=$_sd_rv
         fi
 
@@ -279,13 +304,6 @@ sd_daemon() {
                     if [ "$_sd_last_out" != "$_log_out" ]; then
                         sd_info daemon "伪装 上报=${_sd_last_out:-0}℃（恒定）"
                         _log_out=$_sd_last_out
-                        _log_cnt=0
-                    else
-                        _log_cnt=$((_log_cnt + 1))
-                        if [ "$_log_cnt" -ge 60 ]; then
-                            sd_info daemon "摘要 上报=${_sd_last_out:-0}℃（恒定）"
-                            _log_cnt=0
-                        fi
                     fi
                     ;;
                 charge)
@@ -330,19 +348,7 @@ sd_daemon() {
         sd_hb_write
         sd_telemetry_write
 
-        sd_hz_guard; _hzr=$?
-        case "$_hzr" in
-            1)  _hz_n=$((_hz_n + 1))
-                if [ $((_hz_n % 4)) -eq 1 ]; then
-                    sd_info daemon "刷新率被系统改回，已补写（累计 ${_hz_n} 次）"
-                    sd_sync_desc
-                fi ;;
-            2)  [ $((cnt % 40)) -eq 0 ] && \
-                    sd_info daemon "刷新率写入被拒绝，已暂停补写（厂商锁定显示策略）" ;;
-            3)  [ $((cnt % 40)) -eq 0 ] && \
-                    sd_info daemon "省电模式开启，刷新率交回系统管理" ;;
-            *)  _hz_n=0 ;;
-        esac
+        _qc_hz_check main
 
         _sd_pause "$_ws"
     done

@@ -254,12 +254,13 @@ sd_session() {
 
 
 sd_dump_env() {
+    [ "$_sd_st_loaded" = 1 ] || sd_state_load
+    [ "${_sd_lv:-0}" -ge 1 ] || return 0
     local dev rom kver zones emul sentinel stype stemp _e _sh _emul_n _emul_head
     dev="$(getprop ro.product.odm.manufacturer 2>/dev/null) $(getprop ro.product.model 2>/dev/null)"
     dev=$(printf '%s' "$dev" | sed 's/^ *//; s/ *$//')
     rom=$(getprop ro.build.display.id 2>/dev/null)
     kver=$(uname -r 2>/dev/null)
-    [ "$_sd_st_loaded" = 1 ] || sd_state_load
     sd_zone_scan
 
     zones=0
@@ -5394,6 +5395,7 @@ sd_chg_line_fill() {
         ibs="?"
     fi
     case "$ibs" in ''|*[!0-9.]*) ibs="?" ;; esac
+    [ "$pb" != -0.0 ] || pb=0.0
     _sd_chg_line_v=$(printf 'vusb=%sV iusb=%sA imax=%sA vbat=%sV ibat=%smA pin=%sW pb=%sW %s%% %s℃ cool=%s vooc=%s tech=%s type=%s rtype=%s scr=%s cells=%s status=%s' \
         "$1" "$ibs" "$2" "$3" "$4" "$pin" "$pb" "${cap:-?}" "${bt:-?}" "${cool:-?}" "${vooc:-?}" \
         "${tech:-?}" "${type:-?}" "${rtype:-?}" "${_sd_screen_on:-?}" "$cells" "${st:-?}")
@@ -5648,9 +5650,10 @@ sd_tier_report() {
 sd_chg_snapshot() {
     local charging="${1:-0}" line st now why key
     [ "${_sd_lv:-0}" -ge 1 ] || return 0
-    _sd_now; now=$_sd_rv
-    # 插拔的瞬间必须记下来，只有"状态没变"时才按 30s 节流
+    _sd_uptime; now=$_sd_rv
+    # 插拔的瞬间必须记下来，只有"状态没变"时才按 30s 节流（兼容开机早期 _sd_chg_scan=0）
     if [ "$charging" = "${_sd_chg_last_chg:-x}" ] && [ "$charging" != 1 ] && \
+       [ "${_sd_chg_scan:-0}" -gt 0 ] && [ "$now" -ge "$_sd_chg_scan" ] && \
        [ $((now - _sd_chg_scan)) -lt 30 ]; then
         return 0
     fi
@@ -5674,7 +5677,7 @@ sd_chg_snapshot() {
     _sd_chg_last_st=$st
 
     if [ "$key" = "$_sd_chg_key" ]; then
-        if [ "$charging" = 1 ] && [ $((now - _sd_chg_at)) -ge 600 ]; then
+        if { [ "$charging" = 1 ] && [ $((now - _sd_chg_at)) -ge 600 ]; } || [ $((now - _sd_chg_at)) -ge 1800 ]; then
             _sd_chg_emit "定时 $line"
             _sd_chg_at=$now
         fi
@@ -5931,8 +5934,16 @@ sd_hz_now() {
         v=$(cmd display get-active-mode 0 2>/dev/null \
             | sed -n 's/.*Refresh Rate: \([0-9][0-9.]*\) Hz.*/\1/p')
     fi
-    [ -n "$v" ] || v=$(dumpsys display 2>/dev/null \
-        | grep -oE 'fps=[0-9]+(\.[0-9]+)?' | head -n 1 | cut -d= -f2)
+    # 支持模式列表中的第一个 fps 不是正在显示的模式，必须先裁掉 supportedModes 之后只匹配当前活跃刷新率。
+    if [ -z "$v" ]; then
+        v=$(dumpsys display 2>/dev/null | awk '
+          /mDisplayInfo=DisplayInfo/ && /displayId[= ]+0[, ]/ {
+            sub(/supportedModes.*/, "")
+            if (match($0, /refreshRate[= ]+[0-9.]+/)) {
+              v=substr($0,RSTART,RLENGTH);sub(/^[^0-9]+/,"",v);print v;exit
+            }
+          }')
+    fi
     case "$v" in ''|*[!0-9.]*) return 1 ;; esac
     awk -v v="$v" 'BEGIN { printf "%d", v + 0.5 }'
 }
@@ -5950,39 +5961,44 @@ sd_hz_hard() { [ "$_sd_st_loaded" = 1 ] || sd_state_load; [ "${_st_hz_hard:-0}" 
 _hz_peak=""
 _hz_min=""
 sd_hz_readpair() {
-    local out kv
+    local v out nl='
+'
     _hz_peak=""
     _hz_min=""
     command -v settings >/dev/null 2>&1 || return 1
-    out=$(settings list system 2>/dev/null)
+    out=$(settings list system 2>/dev/null) || out=""
     if [ -n "$out" ]; then
-        kv=$(printf '%s\n' "$out" | tr -d '\r' | awk -F= '
-            $1=="peak_refresh_rate" { p=$2 }
-            $1=="min_refresh_rate"  { m=$2 }
-            END { printf "%s|%s\n", p, m }
-        ')
-        _hz_peak=${kv%%|*}
-        _hz_min=${kv#*|}
+        out="$nl$out$nl"
+        case "$out" in *"${nl}peak_refresh_rate="*) v=${out#*"${nl}peak_refresh_rate="}; _hz_peak=${v%%"$nl"*} ;; esac
+        case "$out" in *"${nl}min_refresh_rate="*)  v=${out#*"${nl}min_refresh_rate="};  _hz_min=${v%%"$nl"*}  ;; esac
     else
-        _hz_peak=$(settings get system peak_refresh_rate 2>/dev/null | tr -d '\r')
-        _hz_min=$(settings get system min_refresh_rate 2>/dev/null | tr -d '\r')
+        _hz_peak=$(settings get system peak_refresh_rate 2>/dev/null) || return 1
+        _hz_min=$(settings get system min_refresh_rate 2>/dev/null) || return 1
     fi
+    _hz_peak=${_hz_peak%"$SD_CR"}; _hz_min=${_hz_min%"$SD_CR"}
     return 0
 }
 
+_sd_hz_matches() {
+    local val whole frac
+    for val in "$_hz_peak" "$_hz_min"; do
+        case "$val" in ''|*[!0-9.]*|*.*.*|.*) return 1 ;; esac
+        whole=${val%%.*}
+        case "$val" in *.*) frac=${val#*.}; case "$frac" in [5-9]*) whole=$((whole + 1)) ;; esac ;; esac
+        [ "$whole" = "$1" ] || return 1
+    done
+}
 
 sd_hz_write() {
-    settings put system peak_refresh_rate "$1" 2>/dev/null
+    settings put system peak_refresh_rate "$1" 2>/dev/null || return 1
     settings put system min_refresh_rate "$1" 2>/dev/null
-    return 0
 }
 
 
 sd_hz_lowpower() {
     local v
-    v=$(settings get global low_power 2>/dev/null | tr -d '\r')
-    [ "$v" = "1" ] && { echo 1; return 0; }
-    echo 0
+    v=$(settings get global low_power 2>/dev/null) || { echo 1; return; }
+    case "${v%"$SD_CR"}" in 0|null) echo 0 ;; *) echo 1 ;; esac
 }
 
 sd_hz_mcfr_on() {
@@ -6081,9 +6097,7 @@ sd_hz_set() {
         sd_hz_mcfr_relax
     fi
 
-    sd_hz_readpair
-    cur=${_hz_peak%%.*}
-    if [ "$cur" != "$v" ]; then
+    if ! sd_hz_readpair || ! _sd_hz_matches "$v"; then
         prev_p=$(sd_state_get hz_prev_peak "")
         prev_m=$(sd_state_get hz_prev_min "")
         case "$prev_p" in
@@ -6100,7 +6114,7 @@ sd_hz_set() {
         return 1
     fi
 
-    sd_state_set hz "$v"
+    sd_state_set hz "$v" || { echo "未能保存刷新率设置"; return 1; }
     now=$(sd_hz_now 2>/dev/null)
     sd_info cmd "刷新率 → ${v}Hz$(sd_hz_hard && echo '（强制）')"
     echo "刷新率 -> ${v}Hz${now:+（当前显示 ${now}Hz）}$(sd_hz_hard && echo ' 强制模式')"
@@ -6108,62 +6122,65 @@ sd_hz_set() {
 
 _hz_bad=0
 _hz_reason=""
+_hz_retry=0
+_hz_target=""
+_hz_before=""
 sd_hz_guard() {
-    local v peak min
-    [ "$_sd_st_loaded" = "1" ] || sd_state_load
-    [ "$_st_hz_hard" = "1" ] || return 0
-    case "$_st_hz" in ''|off|*[!0-9]*) return 0 ;; esac
-    v=$_st_hz
-    sd_hz_readpair
-    peak=${_hz_peak%%.*}
-    min=${_hz_min%%.*}
-    if [ "$peak" = "$v" ] && [ "$min" = "$v" ]; then
-        _hz_bad=0; _hz_reason=""
-        return 0
+    local v now policy
+    [ "$_sd_st_loaded" = 1 ] || sd_state_load
+    if ! sd_hz_hard; then _hz_target=""; _hz_bad=0; _hz_retry=0; return 0; fi
+    v=${_st_hz:-off}
+    case "$v" in ''|off|*[!0-9]*) _hz_target=""; return 0 ;; esac
+    [ "$v" -ge 60 ] && [ "$v" -le 185 ] || return 0
+    if [ "$_hz_target" != "$v" ]; then _hz_target=$v; _hz_bad=0; _hz_retry=0; fi
+    _sd_uptime; now=$_sd_rv
+    if [ "$now" -lt "$_hz_retry" ]; then _hz_reason=cooldown; return 2; fi
+    if ! sd_hz_readpair; then _hz_reason=read_error; return 2; fi
+    if _sd_hz_matches "$v"; then
+        if [ "${1:-}" = fast ]; then return 0; fi
+        policy=$(settings get secure "$SD_MCFR_KEY" 2>/dev/null) || policy=""
+        case "${policy%"$SD_CR"}" in 1|'') _hz_bad=0; _hz_reason=""; return 0 ;; esac
     fi
-    if [ "$(sd_hz_lowpower)" = "1" ]; then
-        _hz_bad=0; _hz_reason=low_power
-        return 3
-    fi
-    if [ "$_hz_bad" -ge 3 ]; then
-        _hz_reason=blocked
-        return 2
-    fi
-    sd_hz_write "$v"
+    if [ "$(sd_hz_lowpower)" = 1 ]; then _hz_reason=low_power; return 3; fi
+    _hz_before="${_hz_peak:-null}/${_hz_min:-null}"
+    if ! _sd_hz_matches "$v"; then sd_hz_write "$v"; fi
     sd_hz_mcfr_on
-    sd_hz_readpair
-    peak=${_hz_peak%%.*}
-    if [ "$peak" = "$v" ]; then
-        _hz_bad=0; _hz_reason=""
-        return 1
+    if sd_hz_readpair && _sd_hz_matches "$v"; then
+        policy=$(settings get secure "$SD_MCFR_KEY" 2>/dev/null) || policy=""
+        if [ "${policy%"$SD_CR"}" = 1 ] || [ -z "${policy%"$SD_CR"}" ]; then
+            _hz_bad=0; _hz_reason=""
+            return 1
+        fi
     fi
     _hz_bad=$((_hz_bad + 1)); _hz_reason=blocked
+    if [ "$_hz_bad" -ge 3 ]; then _hz_retry=$((now + 60)); _hz_bad=0; fi
     return 2
 }
 
 sd_hz_state_text() {
-    local v peak min
+    local v
     v=$(sd_hz_want) || { echo off; return 0; }
-    sd_hz_readpair
-    peak=${_hz_peak%%.*}
-    min=${_hz_min%%.*}
-    [ "$peak" = "$v" ] && [ "$min" = "$v" ] || { echo drift; return 0; }
-    [ "$(sd_hz_lowpower)" = "1" ] && { echo low_power; return 0; }
+    sd_hz_readpair || { echo unknown; return 0; }
+    [ "$(sd_hz_lowpower)" = 1 ] && { echo low_power; return 0; }
+    _sd_hz_matches "$v" || { echo drift; return 0; }
     echo ok
 }
 
 sd_hz_boot() {
-    local v cur
+    local v
     v=$(sd_hz_want) || return 0
-    sd_hz_readpair
-    cur=${_hz_peak%%.*}
-    if [ "$cur" = "$v" ]; then
-        if sd_hz_hard; then sd_hz_mcfr_on; fi
-        return 0
+    [ "$(sd_hz_lowpower)" = 0 ] || return 0
+    sd_hz_readpair || return 1
+    if ! _sd_hz_matches "$v"; then
+        sd_hz_write "$v"
+        if ! sd_hz_readpair || ! _sd_hz_matches "$v"; then
+            sd_warn boot "刷新率校验失败：目标 $v，最高/最低 ${_hz_peak:-?}/${_hz_min:-?}"
+            return 1
+        fi
+        sd_info boot "刷新率上下限已恢复 ${v}Hz"
     fi
-    sd_hz_write "$v"
     if sd_hz_hard; then sd_hz_mcfr_on; fi
-    sd_info boot "刷新率被系统重置，已补写 ${v}Hz"
+    return 0
 }
 
 sd_bcc_parse() {

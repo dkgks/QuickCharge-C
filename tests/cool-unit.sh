@@ -1315,6 +1315,58 @@ grep -qF 'dual-cell' "$MOD/webroot/index.html" 2>/dev/null \
     && ok "webroot/index.html 含双电芯显示与仅充电显示输入电压逻辑" \
     || bad "webroot/index.html 缺双电芯或 vusb 仅充电门控逻辑"
 
+echo "[25] v4.0.4 回归：_sd_hz_matches 浮点舍入 / dumpsys active refreshRate / sd_hz_guard 冷却退避 / 开机早期快照计时"
+setup
+out_hz_m=$(run_qc '
+    _hz_peak="119.99"; _hz_min="120.0"; _sd_hz_matches 120 && a=1 || a=0
+    _hz_peak="120.0";  _hz_min="60.0";  _sd_hz_matches 120 && b=1 || b=0
+    printf "%s:%s" "$a" "$b"
+')
+chk "_sd_hz_matches 舍入 119.99->120 并拦截 min=60.0 不匹配" "$out_hz_m" "1:0"
+
+out_hz_d=$(run_qc '
+    cmd() { return 1; }
+    dumpsys() {
+        printf "  mDisplayInfo=DisplayInfo{\"Built-in\", displayId 0, refreshRate=120.00001, supportedModes=[Mode{id=1, fps=60.0}, Mode{id=2, fps=120.0}]}\n"
+    }
+    sd_hz_now
+')
+chk "sd_hz_now dumpsys display 跳过 supportedModes 提取活跃 refreshRate=120" "$out_hz_d" "120"
+
+out_hz_cd=$(run_qc '
+    printf "hz=120\nhz_hard=1\n" >>"$SD_DATA/state.conf"
+    sd_state_load
+    settings() {
+        case "$1:$2:$3" in
+            list:system:*) printf "peak_refresh_rate=60.0\r\nmin_refresh_rate=60.0\r\n" ;;
+            get:global:low_power) printf "0\n" ;;
+            get:secure:*) printf "1\n" ;;
+        esac
+        return 0
+    }
+    SD_UPTIME=100
+    sd_hz_guard main; r1=$?; reason1=$_hz_reason
+    sd_hz_guard main; r2=$?; reason2=$_hz_reason
+    sd_hz_guard main; r3=$?; reason3=$_hz_reason
+    sd_hz_guard main; r4=$?; reason4=$_hz_reason
+    SD_UPTIME=161
+    sd_hz_guard main; r5=$?; reason5=$_hz_reason
+    printf "%s:%s:%s:%s/%s:%s/%s" "$r1" "$r2" "$r3" "$r4" "$reason4" "$r5" "$reason5"
+')
+chk "sd_hz_guard 连败 3 次进入 60s cooldown 并于过期后重试" "$out_hz_cd" "2:2:2:2/cooldown:2/blocked"
+
+setup
+printf 'Discharging\n' >"$ROOT/ps/battery/status"
+run_qc '
+    SD_UPTIME=10
+    _sd_chg_scan=0
+    _sd_chg_last_chg=0
+    sd_chg_snapshot 0
+'
+grep -q '首帧 ' "$BASE/data/log.txt" 2>/dev/null \
+    && ok "sd_chg_snapshot 开机早期 (uptime=10,_sd_chg_scan=0) 不误节流正常记录首帧" \
+    || bad "sd_chg_snapshot 开机早期被误节流跳过"
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

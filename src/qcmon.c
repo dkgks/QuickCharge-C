@@ -4260,8 +4260,8 @@ static int hz_read_pair(int *peak, int *mn)
     while (*p) {
         char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
-        if (len > 17 && !strncmp(p, "peak_refresh_rate=", 18)) *peak = atoi(p + 18);
-        else if (len > 16 && !strncmp(p, "min_refresh_rate=", 17)) *mn = atoi(p + 17);
+        if (len > 18 && !strncmp(p, "peak_refresh_rate=", 18)) *peak = (int)(strtod(p + 18, NULL) + 0.5);
+        else if (len > 17 && !strncmp(p, "min_refresh_rate=", 17)) *mn = (int)(strtod(p + 17, NULL) + 0.5);
         if (!nl) break;
         p = nl + 1;
     }
@@ -4271,8 +4271,12 @@ static int hz_read_pair(int *peak, int *mn)
 static int hz_lowpower(void)
 {
     char out[64];
-    if (cmd_capture("settings get global low_power 2>/dev/null", out, sizeof out) < 0) return 0;
-    return atoi(out) == 1;
+    if (cmd_capture("settings get global low_power 2>/dev/null", out, sizeof out) < 0) return 1;
+    char *s = out;
+    while (*s == ' ' || *s == '\t') s++;
+    char *e = s + strlen(s);
+    while (e > s && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+    return (!strcmp(s, "0") || !strcmp(s, "null")) ? 0 : 1;
 }
 
 static void hz_mcfr_on(void)
@@ -4293,15 +4297,20 @@ static void hz_mcfr_on(void)
 /* 返回：0 无需处理 / 1 已补写 / 2 被拒绝 / 3 省电模式接管 */
 static int hz_guard(void)
 {
-    if (!g_c.hz_hard) return 0;
+    static int g_hz_target = 0;
+    static long g_hz_retry = 0;
+    if (!g_c.hz_hard) { g_hz_target = 0; g_hz_bad = 0; g_hz_retry = 0; return 0; }
     int v = hz_want();
-    if (!v) return 0;
+    if (!v) { g_hz_target = 0; return 0; }
+    if (g_hz_target != v) { g_hz_target = v; g_hz_bad = 0; g_hz_retry = 0; }
+
+    long now = uf_now_s();
+    if (now < g_hz_retry) return 2;
 
     int peak = -1, mn = -1;
-    hz_read_pair(&peak, &mn);
+    if (hz_read_pair(&peak, &mn) < 0) return 2;
     if (peak == v && mn == v) { g_hz_bad = 0; return 0; }
-    if (hz_lowpower()) { g_hz_bad = 0; return 3; }
-    if (g_hz_bad >= 3) return 2;
+    if (hz_lowpower()) return 3;
 
     char c[256];
     snprintf(c, sizeof c, "settings put system peak_refresh_rate %d 2>/dev/null", v);
@@ -4310,9 +4319,9 @@ static int hz_guard(void)
     if (system(c) < 0) { /* settings 不存在时忽略 */ }
     hz_mcfr_on();
 
-    hz_read_pair(&peak, &mn);
-    if (peak == v) { g_hz_bad = 0; return 1; }
+    if (hz_read_pair(&peak, &mn) == 0 && peak == v && mn == v) { g_hz_bad = 0; return 1; }
     g_hz_bad++;
+    if (g_hz_bad >= 3) { g_hz_retry = now + 60; g_hz_bad = 0; }
     return 2;
 }
 
@@ -4321,10 +4330,11 @@ static void hz_boot(void)
     if (g_sys[0]) return;
     int want = hz_want();
     if (!want) return;
+    if (hz_lowpower()) return;
 
     int peak = -1, mn = -1;
     if (hz_read_pair(&peak, &mn) < 0) return;
-    if (peak == want) {
+    if (peak == want && mn == want) {
         if (g_c.hz_hard) hz_mcfr_on();
         return;
     }

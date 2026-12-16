@@ -621,9 +621,7 @@ case "$1" in
                  on|hard|1)  v=$(sd_hz_want) || { echo "先选一个刷新率档位"; exit 1; }
                              sd_state_set hz_hard 1 || { echo "写入 state.conf 失败" >&2; exit 1; }
                              sd_hz_write "$v"; sd_hz_mcfr_on
-                             sd_hz_readpair
-                             cur=${_hz_peak%%.*}
-                             if [ "$cur" != "$v" ]; then
+                             if ! sd_hz_readpair || ! _sd_hz_matches "$v"; then
                                  sd_state_set hz_hard 0; sd_hz_mcfr_relax
                                  echo "写入失败：系统拒绝修改刷新率"
                                  exit 1
