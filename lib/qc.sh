@@ -5886,15 +5886,31 @@ sd_pwr_drop_watch() {
     return 0
 }
 
+sd_tmo() {
+    local sec="$1"; shift
+    local cmd="$1"
+    case "$(type "$cmd" 2>/dev/null)" in
+        *function*) "$@" ;;
+        *)
+            if command -v timeout >/dev/null 2>&1; then
+                timeout "$sec" "$@"
+            elif [ -x /system/bin/timeout ]; then
+                /system/bin/timeout "$sec" "$@"
+            else
+                "$@"
+            fi ;;
+    esac
+}
+
 SD_MCFR_KEY=match_content_frame_rate
 
 sd_hz_supported() {
     local out=""
     if command -v cmd >/dev/null 2>&1; then
-        out=$(cmd display get-supported-modes 0 2>/dev/null \
+        out=$(sd_tmo 8 cmd display get-supported-modes 0 2>/dev/null \
               | sed -n 's/.*Refresh Rate: \([0-9][0-9.]*\) Hz.*/\1/p')
     fi
-    [ -n "$out" ] || out=$(dumpsys display 2>/dev/null \
+    [ -n "$out" ] || out=$(sd_tmo 8 dumpsys display 2>/dev/null \
         | grep -oE 'fps=[0-9]+(\.[0-9]+)?' | cut -d= -f2)
     printf '%s\n' "$out" | awk 'NF { printf "%d\n", $1 + 0.5 }' | sort -n | uniq
 }
@@ -5931,12 +5947,12 @@ _sd_hz_list() {
 sd_hz_now() {
     local v=""
     if command -v cmd >/dev/null 2>&1; then
-        v=$(cmd display get-active-mode 0 2>/dev/null \
+        v=$(sd_tmo 8 cmd display get-active-mode 0 2>/dev/null \
             | sed -n 's/.*Refresh Rate: \([0-9][0-9.]*\) Hz.*/\1/p')
     fi
     # 支持模式列表中的第一个 fps 不是正在显示的模式，必须先裁掉 supportedModes 之后只匹配当前活跃刷新率。
     if [ -z "$v" ]; then
-        v=$(dumpsys display 2>/dev/null | awk '
+        v=$(sd_tmo 8 dumpsys display 2>/dev/null | awk '
           /mDisplayInfo=DisplayInfo/ && /displayId[= ]+0[, ]/ {
             sub(/supportedModes.*/, "")
             if (match($0, /refreshRate[= ]+[0-9.]+/)) {
@@ -5966,14 +5982,14 @@ sd_hz_readpair() {
     _hz_peak=""
     _hz_min=""
     command -v settings >/dev/null 2>&1 || return 1
-    out=$(settings list system 2>/dev/null) || out=""
+    out=$(sd_tmo 8 settings list system 2>/dev/null) || out=""
     if [ -n "$out" ]; then
         out="$nl$out$nl"
         case "$out" in *"${nl}peak_refresh_rate="*) v=${out#*"${nl}peak_refresh_rate="}; _hz_peak=${v%%"$nl"*} ;; esac
         case "$out" in *"${nl}min_refresh_rate="*)  v=${out#*"${nl}min_refresh_rate="};  _hz_min=${v%%"$nl"*}  ;; esac
     else
-        _hz_peak=$(settings get system peak_refresh_rate 2>/dev/null) || return 1
-        _hz_min=$(settings get system min_refresh_rate 2>/dev/null) || return 1
+        _hz_peak=$(sd_tmo 8 settings get system peak_refresh_rate 2>/dev/null) || return 1
+        _hz_min=$(sd_tmo 8 settings get system min_refresh_rate 2>/dev/null) || return 1
     fi
     _hz_peak=${_hz_peak%"$SD_CR"}; _hz_min=${_hz_min%"$SD_CR"}
     return 0
@@ -5990,27 +6006,27 @@ _sd_hz_matches() {
 }
 
 sd_hz_write() {
-    settings put system peak_refresh_rate "$1" 2>/dev/null || return 1
-    settings put system min_refresh_rate "$1" 2>/dev/null
+    sd_tmo 8 settings put system peak_refresh_rate "$1" 2>/dev/null || return 1
+    sd_tmo 8 settings put system min_refresh_rate "$1" 2>/dev/null
 }
 
 
 sd_hz_lowpower() {
     local v
-    v=$(settings get global low_power 2>/dev/null) || { echo 1; return; }
+    v=$(sd_tmo 8 settings get global low_power 2>/dev/null) || { echo 1; return; }
     case "${v%"$SD_CR"}" in 0|null) echo 0 ;; *) echo 1 ;; esac
 }
 
 sd_hz_mcfr_on() {
     if [ -z "$(sd_state_get hz_prev_mcfr "")" ]; then
         local pv
-        pv=$(settings get secure "$SD_MCFR_KEY" 2>/dev/null | tr -d '\r')
+        pv=$(sd_tmo 8 settings get secure "$SD_MCFR_KEY" 2>/dev/null | tr -d '\r')
         case "$pv" in ''|null) pv=none ;; esac
         sd_state_set hz_prev_mcfr "$pv"
     fi
-    settings put secure "$SD_MCFR_KEY" 1 2>/dev/null
+    sd_tmo 8 settings put secure "$SD_MCFR_KEY" 1 2>/dev/null
     command -v cmd >/dev/null 2>&1 && \
-        cmd display set-match-content-frame-rate-policy 1 >/dev/null 2>&1
+        sd_tmo 8 cmd display set-match-content-frame-rate-policy 1 >/dev/null 2>&1
     return 0
 }
 
@@ -6020,15 +6036,15 @@ sd_hz_mcfr_off() {
     prev=$(sd_state_get hz_prev_mcfr "")
     case "$prev" in
         none|'')
-                  settings delete secure "$SD_MCFR_KEY" 2>/dev/null
+                  sd_tmo 8 settings delete secure "$SD_MCFR_KEY" 2>/dev/null
                   command -v cmd >/dev/null 2>&1 && \
-                      cmd display set-match-content-frame-rate-policy 2 >/dev/null 2>&1 ;;
-        1|2|3)    settings put secure "$SD_MCFR_KEY" "$prev" 2>/dev/null
+                      sd_tmo 8 cmd display set-match-content-frame-rate-policy 2 >/dev/null 2>&1 ;;
+        1|2|3)    sd_tmo 8 settings put secure "$SD_MCFR_KEY" "$prev" 2>/dev/null
                   command -v cmd >/dev/null 2>&1 && \
-                      cmd display set-match-content-frame-rate-policy "$prev" >/dev/null 2>&1 ;;
-        *)        settings put secure "$SD_MCFR_KEY" 2 2>/dev/null
+                      sd_tmo 8 cmd display set-match-content-frame-rate-policy "$prev" >/dev/null 2>&1 ;;
+        *)        sd_tmo 8 settings put secure "$SD_MCFR_KEY" 2 2>/dev/null
                   command -v cmd >/dev/null 2>&1 && \
-                      cmd display set-match-content-frame-rate-policy 2 >/dev/null 2>&1 ;;
+                      sd_tmo 8 cmd display set-match-content-frame-rate-policy 2 >/dev/null 2>&1 ;;
     esac
     sd_state_set hz_prev_mcfr ""
     return 0
@@ -6046,12 +6062,12 @@ sd_hz_restore() {
     p=$(sd_state_get hz_prev_peak "")
     m=$(sd_state_get hz_prev_min "")
     case "$p" in
-        ''|null|*[!0-9.]*) settings delete system peak_refresh_rate 2>/dev/null ;;
-        *) settings put system peak_refresh_rate "$p" 2>/dev/null ;;
+        ''|null|*[!0-9.]*) sd_tmo 8 settings delete system peak_refresh_rate 2>/dev/null ;;
+        *) sd_tmo 8 settings put system peak_refresh_rate "$p" 2>/dev/null ;;
     esac
     case "$m" in
-        ''|null|*[!0-9.]*) settings delete system min_refresh_rate 2>/dev/null ;;
-        *) settings put system min_refresh_rate "$m" 2>/dev/null ;;
+        ''|null|*[!0-9.]*) sd_tmo 8 settings delete system min_refresh_rate 2>/dev/null ;;
+        *) sd_tmo 8 settings put system min_refresh_rate "$m" 2>/dev/null ;;
     esac
     sd_hz_mcfr_relax
     sd_state_set hz off
@@ -6082,8 +6098,8 @@ sd_hz_set() {
     fi
 
     if [ "$(sd_state_get hz off)" = "off" ]; then
-        sd_state_set hz_prev_peak "$(settings get system peak_refresh_rate 2>/dev/null | tr -d '\r')"
-        sd_state_set hz_prev_min  "$(settings get system min_refresh_rate 2>/dev/null | tr -d '\r')"
+        sd_state_set hz_prev_peak "$(sd_tmo 8 settings get system peak_refresh_rate 2>/dev/null | tr -d '\r')"
+        sd_state_set hz_prev_min  "$(sd_tmo 8 settings get system min_refresh_rate 2>/dev/null | tr -d '\r')"
         sd_state_set hz_prev_mcfr ""
     fi
 
@@ -6101,12 +6117,12 @@ sd_hz_set() {
         prev_p=$(sd_state_get hz_prev_peak "")
         prev_m=$(sd_state_get hz_prev_min "")
         case "$prev_p" in
-            ''|null|*[!0-9.]*) settings delete system peak_refresh_rate 2>/dev/null ;;
-            *) settings put system peak_refresh_rate "$prev_p" 2>/dev/null ;;
+            ''|null|*[!0-9.]*) sd_tmo 8 settings delete system peak_refresh_rate 2>/dev/null ;;
+            *) sd_tmo 8 settings put system peak_refresh_rate "$prev_p" 2>/dev/null ;;
         esac
         case "$prev_m" in
-            ''|null|*[!0-9.]*) settings delete system min_refresh_rate 2>/dev/null ;;
-            *) settings put system min_refresh_rate "$prev_m" 2>/dev/null ;;
+            ''|null|*[!0-9.]*) sd_tmo 8 settings delete system min_refresh_rate 2>/dev/null ;;
+            *) sd_tmo 8 settings put system min_refresh_rate "$prev_m" 2>/dev/null ;;
         esac
         sd_hz_mcfr_relax
         sd_state_set hz_hard "$prev_hard"
@@ -6138,7 +6154,7 @@ sd_hz_guard() {
     if ! sd_hz_readpair; then _hz_reason=read_error; return 2; fi
     if _sd_hz_matches "$v"; then
         if [ "${1:-}" = fast ]; then return 0; fi
-        policy=$(settings get secure "$SD_MCFR_KEY" 2>/dev/null) || policy=""
+        policy=$(sd_tmo 8 settings get secure "$SD_MCFR_KEY" 2>/dev/null) || policy=""
         case "${policy%"$SD_CR"}" in 1|'') _hz_bad=0; _hz_reason=""; return 0 ;; esac
     fi
     if [ "$(sd_hz_lowpower)" = 1 ]; then _hz_reason=low_power; return 3; fi
@@ -6146,7 +6162,7 @@ sd_hz_guard() {
     if ! _sd_hz_matches "$v"; then sd_hz_write "$v"; fi
     sd_hz_mcfr_on
     if sd_hz_readpair && _sd_hz_matches "$v"; then
-        policy=$(settings get secure "$SD_MCFR_KEY" 2>/dev/null) || policy=""
+        policy=$(sd_tmo 8 settings get secure "$SD_MCFR_KEY" 2>/dev/null) || policy=""
         if [ "${policy%"$SD_CR"}" = 1 ] || [ -z "${policy%"$SD_CR"}" ]; then
             _hz_bad=0; _hz_reason=""
             return 1

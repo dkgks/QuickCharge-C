@@ -1367,6 +1367,38 @@ grep -q '首帧 ' "$BASE/data/log.txt" 2>/dev/null \
     && ok "sd_chg_snapshot 开机早期 (uptime=10,_sd_chg_scan=0) 不误节流正常记录首帧" \
     || bad "sd_chg_snapshot 开机早期被误节流跳过"
 
+echo "[26] v4.0.5 回归：sd_tmo 超时封装 / WebUI 心跳停滞、FIFO 队列、读数防覆盖与滑块代次保护契约"
+setup
+mkdir -p "$BASE/fakebin"
+cat >"$BASE/fakebin/timeout" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$FAKE_TMO_LOG"
+shift
+exec "$@"
+EOF
+chmod +x "$BASE/fakebin/timeout"
+out_tmo_ext=$(FAKE_TMO_LOG="$BASE/tmo.log" PATH="$BASE/fakebin:$PATH" run_qc 'sd_tmo 8 echo ok_ext')
+chk "sd_tmo 对外部命令走 timeout 8" "$out_tmo_ext" "ok_ext"
+grep -q '^8 echo ok_ext$' "$BASE/tmo.log" 2>/dev/null \
+    && ok "sd_tmo 传递正确超时秒数与参数" \
+    || bad "sd_tmo 未按预期调用 timeout: $(cat "$BASE/tmo.log" 2>/dev/null)"
+
+rm -f "$BASE/tmo.log"
+out_tmo_fn=$(FAKE_TMO_LOG="$BASE/tmo.log" PATH="$BASE/fakebin:$PATH" run_qc '
+    my_stub() { printf "stub:%s" "$1"; }
+    sd_tmo 8 my_stub hi
+')
+chk "sd_tmo 对 shell 函数桩直接执行" "$out_tmo_fn" "stub:hi"
+chk "sd_tmo 调用函数桩时不触发外部 timeout" "$(test -s "$BASE/tmo.log" && echo called || echo skipped)" "skipped"
+
+for _req in 'hbState' 'cmdLane' '_laneQueue' '上次有效数据 · 当前状态未知' '心跳停滞' 'reqSeq'; do
+    if grep -qF "$_req" "$MOD/webroot/index.html" 2>/dev/null; then
+        ok "webroot/index.html 含 $_req"
+    else
+        bad "webroot/index.html 缺 $_req"
+    fi
+done
+
 echo
 echo "结果：通过 $PASS，失败 $FAIL"
 [ "$FAIL" -eq 0 ]

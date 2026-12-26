@@ -4228,16 +4228,38 @@ static void charge_tick(void)
 
 /* ------------------------------------------------------------------ 高刷 */
 
+static const char *tmo_bin(void)
+{
+    if (access("/system/bin/timeout", X_OK) == 0) return "/system/bin/timeout";
+    if (access("/usr/bin/timeout", X_OK) == 0) return "/usr/bin/timeout";
+    return NULL;
+}
+
+static int cmd_run_tmo(const char *cmd, int sec)
+{
+    const char *tb = tmo_bin();
+    char buf[512];
+    if (tb && sec > 0 && snprintf(buf, sizeof buf, "%s %d %s", tb, sec, cmd) < (int)sizeof buf)
+        return system(buf);
+    return system(cmd);
+}
+
 static int cmd_capture(const char *cmd, char *out, size_t n)
 {
+    const char *tb = tmo_bin();
+    char buf[512];
+    const char *run = cmd;
     out[0] = 0;
-    FILE *p = popen(cmd, "r");
+    if (tb && snprintf(buf, sizeof buf, "%s 8 %s", tb, cmd) < (int)sizeof buf)
+        run = buf;
+    FILE *p = popen(run, "r");
     if (!p) return -1;
     size_t o = 0;
     int ch;
     while ((ch = fgetc(p)) != EOF && o < n - 1) out[o++] = (char)ch;
     out[o] = 0;
-    pclose(p);
+    int rc = pclose(p);
+    if (rc != 0) { out[0] = 0; return -1; }
     return out[0] ? 0 : -1;
 }
 
@@ -4290,8 +4312,8 @@ static void hz_mcfr_on(void)
         snprintf(g_c.hz_prev_mcfr, sizeof g_c.hz_prev_mcfr, "%s", out);
         state_set("hz_prev_mcfr", g_c.hz_prev_mcfr);
     }
-    if (system("settings put secure match_content_frame_rate 1 2>/dev/null") < 0) { /* 无 settings 命令 */ }
-    if (system("cmd display set-match-content-frame-rate-policy 1 >/dev/null 2>&1") < 0) { /* 无 cmd 命令 */ }
+    if (cmd_run_tmo("settings put secure match_content_frame_rate 1 2>/dev/null", 8) < 0) { /* 无 settings 命令 */ }
+    if (cmd_run_tmo("cmd display set-match-content-frame-rate-policy 1 >/dev/null 2>&1", 8) < 0) { /* 无 cmd 命令 */ }
 }
 
 /* 返回：0 无需处理 / 1 已补写 / 2 被拒绝 / 3 省电模式接管 */
@@ -4314,9 +4336,9 @@ static int hz_guard(void)
 
     char c[256];
     snprintf(c, sizeof c, "settings put system peak_refresh_rate %d 2>/dev/null", v);
-    if (system(c) < 0) { /* settings 不存在时忽略 */ }
+    if (cmd_run_tmo(c, 8) < 0) { /* settings 不存在时忽略 */ }
     snprintf(c, sizeof c, "settings put system min_refresh_rate %d 2>/dev/null", v);
-    if (system(c) < 0) { /* settings 不存在时忽略 */ }
+    if (cmd_run_tmo(c, 8) < 0) { /* settings 不存在时忽略 */ }
     hz_mcfr_on();
 
     if (hz_read_pair(&peak, &mn) == 0 && peak == v && mn == v) { g_hz_bad = 0; return 1; }
@@ -4340,9 +4362,9 @@ static void hz_boot(void)
     }
     char c[256];
     snprintf(c, sizeof c, "settings put system peak_refresh_rate %d 2>/dev/null", want);
-    if (system(c) < 0) { /* settings 不存在时忽略 */ }
+    if (cmd_run_tmo(c, 8) < 0) { /* settings 不存在时忽略 */ }
     snprintf(c, sizeof c, "settings put system min_refresh_rate %d 2>/dev/null", want);
-    if (system(c) < 0) { /* settings 不存在时忽略 */ }
+    if (cmd_run_tmo(c, 8) < 0) { /* settings 不存在时忽略 */ }
     if (g_c.hz_hard) hz_mcfr_on();
     log_msg("I", "boot", "刷新率被系统重置，已补写 %dHz", want);
 }

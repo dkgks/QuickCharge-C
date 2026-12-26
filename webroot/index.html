@@ -2756,7 +2756,14 @@
     };
   }
 
-  /* ================= SINGLE-FLIGHT LOAD & INFLIGHT APPLY ================= */
+  /* ================= SINGLE-FLIGHT LOAD & FIFO APPLY QUEUE ================= */
+  function validStatusObj(d) {
+    if (!d || typeof d !== "object" || Array.isArray(d)) return false;
+    var keys = Object.keys(d);
+    if (!keys.length) return false;
+    return typeof d.mode === "string" || typeof d.daemon === "boolean";
+  }
+
   var _loading = false, _loadAgain = false;
   function load(cb) {
     if (!MOD) { if (cb) cb(false); return; }
@@ -2764,11 +2771,18 @@
     _loading = true;
     run("json", function (r) {
       _loading = false;
-      var d = parseJSON(r.out);
-      if (!d) {
+      var d = (r.code === 0) ? parseJSON(r.out) : null;
+      if (!validStatusObj(d)) {
         fail("读取状态失败：退出码 " + r.code +
              (r.err ? "，" + pickFirstLine(r.err) : "") +
              (r.out ? "，输出 " + r.out.replace(/\s+/g, " ").slice(0, 120) : "，没有输出"));
+        if (S) {
+          $("sum").textContent = "上次有效数据 · 当前状态未知";
+          $("fcDot1").className = "fluid-dot warn";
+          $("fcTail1").textContent = "状态读取失败";
+          $("shellReadback").className = "readback-status muted";
+          $("shellReadbackText").textContent = "状态未知 · 请刷新";
+        }
         if (cb) cb(false);
         if (_loadAgain) { _loadAgain = false; load(); }
         return;
@@ -2784,25 +2798,39 @@
   var _laterT = null;
   function _later(fn, ms) { clearTimeout(_laterT); _laterT = setTimeout(fn, ms); }
 
-  var _inflight = {};
-  function apply(arg, okMsg, opts) {
-    opts = opts || {};
-    if (_inflight[arg]) {
-      if (opts.done) _inflight[arg].push(opts.done);
-      return;
-    }
-    _inflight[arg] = opts.done ? [opts.done] : [];
+  function cmdLane(arg) {
+    var s = String(arg || "").replace(/^\s+|\s+$/g, "");
+    if (s.indexOf("batt stop_chg") === 0) return "batt_stop_chg";
+    if (s.indexOf("batt stop") === 0) return "batt_stop";
+    if (s.indexOf("ufcs t ") === 0) return "ufcs_t";
+    var head = s.split(/\s+/)[0] || "misc";
+    if (head === "base" || head === "temp") return "temp";
+    if (head === "hzguard") return "hz";
+    if (head === "restart" || head === "rebuild") return "ops";
+    return head;
+  }
+
+  var _laneQueue = {};
+  function drainLane(lane) {
+    var q = _laneQueue[lane];
+    if (!q || q.busy || !q.items.length) return;
+    q.busy = true;
+    var item = q.items.shift();
     var fired = false;
     function fin(ok) {
       if (fired) return;
       fired = true;
-      var callbacks = _inflight[arg] || [];
-      delete _inflight[arg];
+      var callbacks = item.cbs;
       for (var i = 0; i < callbacks.length; i++) {
         try { callbacks[i](ok); } catch (e) {}
       }
+      q.busy = false;
+      if (q.items.length > 0) {
+        drainLane(lane);
+        return;
+      }
       if (!ok) _later(function () { load(); }, 300);
-      else if (opts.quiet) _later(function () { load(); }, 900);
+      else if (item.opts.quiet) _later(function () { load(); }, 900);
       else load();
     }
     function go() {
@@ -2810,18 +2838,18 @@
       setTimeout(function () { go1(); }, 30);
     }
     function go1() {
-      run(arg, function (r) {
+      run(item.arg, function (r) {
         var raw = r.err && !r.out ? r.err : (r.out || r.err || "");
         var arr = raw.replace(/\s+$/, "").split("\n");
         var last = arr[arr.length - 1] || "";
         if (r.code === 0) {
-          toast(okMsg, false);
+          toast(item.okMsg, false);
         } else {
           toast(last || ("设置失败（" + r.code + "）"), true);
-          fail("执行 " + arg + " 失败：" + (last || r.err || ("退出码 " + r.code)));
+          fail("执行 " + item.arg + " 失败：" + (last || r.err || ("退出码 " + r.code)));
         }
         fin(r.code === 0);
-      }, opts.ms || 15000);
+      }, item.opts.ms || 15000);
     }
     if (!MOD) {
       connect(function (cok) {
@@ -2843,7 +2871,43 @@
     go();
   }
 
+  function apply(arg, okMsg, opts) {
+    opts = opts || {};
+    var lane = cmdLane(arg);
+    var q = _laneQueue[lane];
+    if (!q) {
+      q = { busy: false, items: [] };
+      _laneQueue[lane] = q;
+    }
+    var last = q.items.length ? q.items[q.items.length - 1] : null;
+    if (last && last.arg === arg) {
+      if (opts.done) last.cbs.push(opts.done);
+      return;
+    }
+    q.items.push({
+      arg: arg,
+      okMsg: okMsg,
+      opts: opts,
+      cbs: opts.done ? [opts.done] : []
+    });
+    if (!q.busy) drainLane(lane);
+  }
+
   /* ================= FORMATTING HELPERS ================= */
+  function hbState(d) {
+    if (!d || d.daemon !== true) return "stopped";
+    var raw = d.daemon_age;
+    if (typeof raw !== "number" || !isFinite(raw)) return "unknown";
+    if (raw < 0) return "starting";
+    var tk = metricNumber(d.tick);
+    var lim = Math.max(45, (tk && tk > 0 ? tk : 15) * 3);
+    return raw > lim ? "stale" : "ok";
+  }
+
+  function validMode(m) {
+    return m === "off" || m === "charge" || m === "static";
+  }
+
   function rewritten(d) {
     if (!d || d.mode === "off") return false;
     if (d.target === null || d.target === undefined || d.target <= 0) return false;
@@ -2910,8 +2974,11 @@
   }
 
   function summary(d) {
-    var r = (d.real === null || d.real === undefined) ? null : d.real;
-    if (!d.daemon) return "守护未运行";
+    var r = (!d || d.real === null || d.real === undefined) ? null : d.real;
+    if (!d || d.daemon !== true) return "守护未运行";
+    var hb = hbState(d);
+    if (hb === "stale") return "心跳停滞 · " + Math.round(d.daemon_age) + "秒未更新";
+    if (hb === "unknown" || !validMode(d.mode)) return "状态未知";
     if (d.mode === "off") return r === null ? "未改写" : "未改写 · 真实 " + r + "℃";
     if (d.mode === "charge" && !d.charging) return "待机中 · 插电后接管";
     if (rewritten(d)) {
@@ -2999,7 +3066,7 @@
 
   function rngBusy(id) {
     var r = RNG[id];
-    return !!(r && (r.drag || new Date().getTime() < r.hold));
+    return !!(r && (r.drag || r.reqSeq > r.doneSeq || new Date().getTime() < r.hold));
   }
 
   function rngPush(id, v) {
@@ -3025,7 +3092,7 @@
     var r = {
       el: el, wrap: wrap, label: $(labelId), fill: $(fillId),
       fmt: fmt, cmd: cmd, onPreview: onPreview || null,
-      hold: 0, drag: 0, t: null
+      hold: 0, drag: 0, t: null, reqSeq: 0, doneSeq: 0
     };
     RNG[id] = r;
     syncFill(id);
@@ -3039,12 +3106,16 @@
     el.addEventListener("input", function () { show(el.value); });
     el.addEventListener("change", function () {
       var v = el.value;
+      var mySeq = ++r.reqSeq;
       clearTimeout(r.t);
-      r.hold = new Date().getTime() + 8000;
+      r.hold = new Date().getTime() + 15000;
       r.t = setTimeout(function () {
         apply(r.cmd(v), "已更新", {
           quiet: true,
-          done: function (ok) { r.hold = ok ? (new Date().getTime() + 250) : 0; }
+          done: function (ok) {
+            if (mySeq > r.doneSeq) r.doneSeq = mySeq;
+            if (mySeq === r.reqSeq) r.hold = ok ? (new Date().getTime() + 250) : 0;
+          }
         });
       }, 200);
     });
@@ -3120,16 +3191,27 @@
     var d = S;
     if (!d) return;
     var fcDot1 = $("fcDot1");
+    var hb = hbState(d);
     if (d.safety) {
       fcDot1.className = "fluid-dot warn";
       $("fcMain1").textContent = "安全模式";
       $("fcMid1").textContent = "配置未挂载";
       $("fcTail1").textContent = "可重置恢复";
-    } else if (!d.daemon) {
+    } else if (hb === "stopped") {
       fcDot1.className = "fluid-dot off";
       $("fcMain1").textContent = "守护未运行";
       $("fcMid1").textContent = mountText(d);
       $("fcTail1").textContent = "请刷新生效";
+    } else if (hb === "stale") {
+      fcDot1.className = "fluid-dot warn";
+      $("fcMain1").textContent = "心跳停滞";
+      $("fcMid1").textContent = Math.round(d.daemon_age) + "s 未更新";
+      $("fcTail1").textContent = "建议刷新守护";
+    } else if (hb === "unknown" || !validMode(d.mode)) {
+      fcDot1.className = "fluid-dot warn";
+      $("fcMain1").textContent = "状态未知";
+      $("fcMid1").textContent = mountText(d);
+      $("fcTail1").textContent = "请点击刷新";
     } else {
       var mountedOk = (d.overrides_off !== 1) && (
         d.mount_mode === "nomount" || d.mount_mode === "meta" || d.mount_mode === "bind"
@@ -3159,6 +3241,9 @@
       } else if (liveChg) {
         fcDot1.className = "fluid-dot";
         $("fcTail1").textContent = "快充守护中";
+      } else if (hb === "starting") {
+        fcDot1.className = "fluid-dot";
+        $("fcTail1").textContent = "等待心跳";
       } else {
         fcDot1.className = "fluid-dot";
         $("fcTail1").textContent = "待机守候";
@@ -3168,6 +3253,7 @@
 
   function render(d) {
     var verStr = "v" + (d.version || "4.0.0");
+    var hb = hbState(d);
     $("aboutVer").textContent = verStr;
     $("aboutMount").textContent = mountText(d);
     $("safety").style.display = d.safety ? "block" : "none";
@@ -3179,9 +3265,20 @@
     updateFluidCloud1();
 
     // Fluid Cloud 3 (Settings)
-    $("fcDot3").className = d.daemon ? "fluid-dot" : "fluid-dot off";
+    if (hb === "stopped") {
+      $("fcDot3").className = "fluid-dot off";
+      $("fcTail3").textContent = "守护已停止";
+    } else if (hb === "stale") {
+      $("fcDot3").className = "fluid-dot warn";
+      $("fcTail3").textContent = "心跳停滞 · " + Math.round(d.daemon_age) + "s";
+    } else if (hb === "unknown" || !validMode(d.mode)) {
+      $("fcDot3").className = "fluid-dot warn";
+      $("fcTail3").textContent = "状态未知";
+    } else {
+      $("fcDot3").className = "fluid-dot";
+      $("fcTail3").textContent = "运行正常";
+    }
     $("fcMain3").textContent = "Quick Charge " + verStr;
-    $("fcTail3").textContent = d.daemon ? "运行正常" : "守护已停止";
 
     // Shell Thermal Card
     eachChild($("modeSeg"), function (b) {
@@ -3195,7 +3292,16 @@
     setSliderDisabled("shell", d.mode === "off");
 
     var rb = $("shellReadback"), rbTxt = $("shellReadbackText");
-    if (d.mode === "off") {
+    if (hb === "stopped") {
+      rb.className = "readback-status warn";
+      rbTxt.textContent = "守护未运行 · 未接管";
+    } else if (hb === "stale") {
+      rb.className = "readback-status warn";
+      rbTxt.textContent = "心跳停滞 · 状态未确认";
+    } else if (hb === "unknown" || !validMode(d.mode)) {
+      rb.className = "readback-status muted";
+      rbTxt.textContent = "状态未知";
+    } else if (d.mode === "off") {
       rb.className = "readback-status muted";
       rbTxt.textContent = "已关闭 · 原厂控温";
     } else if (d.mode === "charge" && !d.charging) {
@@ -3640,7 +3746,7 @@
     run("power", function (r) {
       if (epoch !== sampleEpoch) return;
       pwrBusy = false;
-      var d = parseJSON(r.out);
+      var d = (r.code === 0) ? parseJSON(r.out) : null;
       var w = metricNumber(d && d.w);
       var ma = metricNumber(d && d.ma);
       var mv = metricNumber(d && d.mv);
@@ -3654,9 +3760,6 @@
       if (!d || (w === null && t === null && ma === null)) {
         addCls($("telemetry"), "stale");
         $("psrc").textContent = lastSample ? "读数失败 · 显示的是上次结果" : "读数失败 · 自动重试";
-        pwr = [];
-        tempArr = [];
-        drawSpark();
         return;
       }
 
